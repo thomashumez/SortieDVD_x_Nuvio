@@ -22,6 +22,18 @@ from .utils import (
 
 class MetadataMixin:
 
+    def matches_movie_identity(self, title: str, year: Optional[int], candidate_titles: list[str], candidate_year: Optional[int]) -> bool:
+        if year is None or candidate_year is None:
+            return False
+        if candidate_year < self.config.min_movie_year or abs(candidate_year - year) > 1:
+            return False
+
+        def title_key(value: str) -> str:
+            return normalize_text(re.sub(r"[^a-z0-9]+", " ", strip_accents(value).lower()))
+
+        key = title_key(title)
+        return bool(key) and any(title_key(candidate) == key for candidate in candidate_titles)
+
     def unresolved_imdb_cache_key(self, imdb_id: str) -> str:
         return f"unresolved_imdb::{imdb_id}"
 
@@ -456,24 +468,31 @@ class MetadataMixin:
         if not cleaned_title:
             return ""
 
-        cache_key = f"omdb_search::{cleaned_title.lower()}::{year or ''}"
+        if year is None or year < self.config.min_movie_year:
+            return ""
+        cache_key = f"omdb_search_v2::{cleaned_title.lower()}::{year}"
         cached = self.imdb_cache.get(cache_key)
         if isinstance(cached, dict):
             imdb_id = str(cached.get("imdb_id", ""))
-            return imdb_id if re.fullmatch(r"tt\d+", imdb_id) else ""
+            if re.fullmatch(r"tt\d+", imdb_id):
+                return imdb_id
 
-        params = {"t": cleaned_title, "plot": "short"}
+        params = {"t": cleaned_title, "plot": "short", "type": "movie"}
         if year is not None:
             params["y"] = str(year)
 
         payload = self.fetch_omdb_json_with_key_fallback(params=params)
         if not payload or str(payload.get("Response", "")).lower() != "true":
-            self.imdb_cache[cache_key] = {"imdb_id": ""}
+            return ""
+
+        candidate_year = parse_int(str(payload.get("Year") or ""))
+        if payload.get("Type") != "movie" or not self.matches_movie_identity(
+            cleaned_title, year, [str(payload.get("Title") or "")], candidate_year
+        ):
             return ""
 
         imdb_id = normalize_text(str(payload.get("imdbID") or ""))
         if not re.fullmatch(r"tt\d+", imdb_id):
-            self.imdb_cache[cache_key] = {"imdb_id": ""}
             return ""
 
         self.imdb_cache[cache_key] = {"imdb_id": imdb_id}
@@ -488,13 +507,14 @@ class MetadataMixin:
         if not cleaned_title:
             return ""
 
-        cache_key = f"tmdb_search::{cleaned_title.lower()}::{year or ''}"
+        if year is None or year < self.config.min_movie_year:
+            return ""
+        cache_key = f"tmdb_search_v2::{cleaned_title.lower()}::{year}"
         cached = self.imdb_cache.get(cache_key)
         if isinstance(cached, dict):
             imdb_id = str(cached.get("imdb_id", ""))
-            return imdb_id if re.fullmatch(r"tt\d+", imdb_id) else ""
-
-        query_norm = strip_accents(cleaned_title).lower()
+            if re.fullmatch(r"tt\d+", imdb_id):
+                return imdb_id
 
         # Try language-aware searches first, then fallback to language-neutral.
         search_attempts: list[tuple[str, str]] = [(cleaned_title, "fr-FR")]
@@ -528,63 +548,37 @@ class MetadataMixin:
             if not isinstance(results, list):
                 continue
 
-            query_tokens = {
-                token
-                for token in re.findall(r"[a-z0-9]+", query_norm)
-                if len(token) >= 4
-            }
+            matches: dict[int, int] = {}
+            for item in results:
+                if not isinstance(item, dict) or not isinstance(item.get("id"), int):
+                    continue
+                date = str(item.get("release_date") or "")
+                candidate_year = int(date[:4]) if re.match(r"^\d{4}-\d{2}-\d{2}$", date) else None
+                if self.matches_movie_identity(
+                    cleaned_title, year,
+                    [str(item.get("title") or ""), str(item.get("original_title") or "")],
+                    candidate_year,
+                ):
+                    matches[item["id"]] = abs(candidate_year - year)
+            if not matches:
+                continue
+            closest = min(matches.values())
+            best_ids = [movie_id for movie_id, distance in matches.items() if distance == closest]
+            if len(best_ids) != 1:
+                # Two homonyms with the same year cannot be resolved safely by title.
+                return ""
+            external = self.fetch_tmdb_json(
+                f"/movie/{best_ids[0]}/external_ids",
+                include_default_language=False,
+            )
+            if not isinstance(external, dict):
+                continue
+            imdb_id = normalize_text(str(external.get("imdb_id") or ""))
+            if not re.fullmatch(r"tt\d+", imdb_id):
+                continue
+            self.imdb_cache[cache_key] = {"imdb_id": imdb_id}
+            return imdb_id
 
-            # Pass 1: strict title containment.
-            # Pass 2: relaxed token overlap to survive translated FR titles.
-            for strict in (True, False):
-                for item in results[:10]:
-                    if not isinstance(item, dict):
-                        continue
-
-                    movie_id = item.get("id")
-                    if not isinstance(movie_id, int):
-                        continue
-
-                    candidate_title = normalize_text(str(item.get("title") or ""))
-                    candidate_original = normalize_text(str(item.get("original_title") or ""))
-                    candidate_norm = strip_accents(candidate_title).lower()
-                    candidate_original_norm = strip_accents(candidate_original).lower()
-
-                    if strict:
-                        if candidate_norm and query_norm not in candidate_norm and candidate_norm not in query_norm:
-                            continue
-                    else:
-                        candidate_tokens = {
-                            token
-                            for token in re.findall(
-                                r"[a-z0-9]+",
-                                f"{candidate_norm} {candidate_original_norm}",
-                            )
-                            if len(token) >= 4
-                        }
-                        if query_tokens and not (query_tokens & candidate_tokens):
-                            continue
-
-                    if year is not None:
-                        release_date = normalize_text(str(item.get("release_date") or ""))
-                        year_match = re.match(r"(\d{4})", release_date)
-                        if year_match and abs(int(year_match.group(1)) - year) > 1:
-                            continue
-
-                    external = self.fetch_tmdb_json(
-                        f"/movie/{movie_id}/external_ids",
-                        include_default_language=False,
-                    )
-                    if not isinstance(external, dict):
-                        continue
-                    imdb_id = normalize_text(str(external.get("imdb_id") or ""))
-                    if not re.fullmatch(r"tt\d+", imdb_id):
-                        continue
-
-                    self.imdb_cache[cache_key] = {"imdb_id": imdb_id}
-                    return imdb_id
-
-        self.imdb_cache[cache_key] = {"imdb_id": ""}
         return ""
 
     def fetch_omdb_metadata_by_imdb_id(self, imdb_id: str) -> ImdbMetadata:
@@ -675,17 +669,19 @@ class MetadataMixin:
         if not self.config.enable_imdb_suggestion_fallback:
             return ""
 
-        cache_key = f"search::{cleaned_title.lower()}::{year or ''}"
+        if year is None or year < self.config.min_movie_year:
+            return ""
+        cache_key = f"search_v2::{cleaned_title.lower()}::{year}"
         cached = self.imdb_cache.get(cache_key)
         if isinstance(cached, dict):
             imdb_id = str(cached.get("imdb_id", ""))
-            return imdb_id if re.fullmatch(r"tt\d+", imdb_id) else ""
+            if re.fullmatch(r"tt\d+", imdb_id):
+                return imdb_id
 
         normalized_query = strip_accents(cleaned_title).lower()
         safe_query = re.sub(r"[^a-z0-9 ]+", " ", normalized_query)
         safe_query = normalize_text(safe_query)
         if not safe_query:
-            self.imdb_cache[cache_key] = {"imdb_id": ""}
             return ""
 
         first = safe_query[0]
@@ -693,22 +689,18 @@ class MetadataMixin:
         url = f"{IMDB_SUGGESTION_API}/{first}/{encoded_query}.json"
         raw = self.fetch_url(url)
         if not raw:
-            self.imdb_cache[cache_key] = {"imdb_id": ""}
             return ""
 
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError:
-            self.imdb_cache[cache_key] = {"imdb_id": ""}
             return ""
 
         candidates = payload.get("d") if isinstance(payload, dict) else None
         if not isinstance(candidates, list):
-            self.imdb_cache[cache_key] = {"imdb_id": ""}
             return ""
 
-        best_id = ""
-        query_norm = strip_accents(cleaned_title).lower()
+        matches: dict[str, int] = {}
 
         for item in candidates:
             if not isinstance(item, dict):
@@ -721,18 +713,20 @@ class MetadataMixin:
             if not item_title:
                 continue
 
-            item_norm = strip_accents(item_title).lower()
-            if query_norm not in item_norm and item_norm not in query_norm:
+            if item.get("qid") not in {"movie", "tvMovie"} and item.get("q") not in {"feature", "TV movie"}:
                 continue
 
             item_year = item.get("y")
-            if isinstance(item_year, int) and year is not None and abs(item_year - year) > 1:
+            if not isinstance(item_year, int) or not self.matches_movie_identity(cleaned_title, year, [item_title], item_year):
                 continue
 
-            best_id = imdb_id
-            break
+            matches[imdb_id] = abs(item_year - year)
 
-        self.imdb_cache[cache_key] = {"imdb_id": best_id}
+        closest = min(matches.values()) if matches else None
+        best_ids = [imdb_id for imdb_id, distance in matches.items() if distance == closest]
+        best_id = best_ids[0] if len(best_ids) == 1 else ""
+        if best_id:
+            self.imdb_cache[cache_key] = {"imdb_id": best_id}
         return best_id
 
     def fetch_imdb_metadata(self, imdb_id: str, allow_backfill: bool = True) -> ImdbMetadata:
@@ -983,6 +977,17 @@ class MetadataMixin:
             return False
 
         imdb = self.fetch_imdb_metadata(movie.imdb_id, allow_backfill=allow_network)
+        if movie.year is not None and imdb.year is not None and (
+            abs(movie.year - imdb.year) > 1
+            or (movie.year >= self.config.min_movie_year and imdb.year < self.config.min_movie_year)
+        ):
+            # Discard an incorrect identifier rather than enriching a different homonym.
+            movie.imdb_id = ""
+            movie.tmdb_id = None
+            movie.poster = ""
+            movie.metadata_source = ""
+            self.ensure_canonical_id(movie)
+            return True
         changed = False
 
         if imdb.provider and movie.metadata_source != imdb.provider:
@@ -1105,7 +1110,7 @@ class MetadataMixin:
                     continue
                 seen_ids.add(movie.id)
 
-                if self.config.require_omdb_metadata and not movie.imdb_id:
+                if not movie.imdb_id:
                     resolved_imdb_id = self.lookup_imdb_id_by_title(movie.title, movie.year)
                     if resolved_imdb_id:
                         movie.imdb_id = resolved_imdb_id

@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 from dataclasses import asdict, replace
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -12,11 +13,304 @@ from bs4 import BeautifulSoup
 
 from scripts import build_catalog
 from scripts.catalog import output as catalog_output
+from scripts.catalog import source as catalog_source
+from scripts.catalog import builder as catalog_builder
 from scripts.catalog.models import ImdbMetadata, Movie
 from scripts.catalog.utils import add_months, normalize_provider_image_url, subtract_months
 
 
 class BuildCatalogTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        cache_patch = patch.object(catalog_source, "MOVIE_CACHE_DIR", Path(temporary.name))
+        cache_patch.start()
+        self.addCleanup(cache_patch.stop)
+
+    def test_backfill_resolves_an_imdb_id_after_rejecting_an_old_homonym(self) -> None:
+        builder = build_catalog.GuideRapideBuilder()
+        try:
+            movie = self.make_movie()
+            with patch.object(builder, "fetch_imdb_metadata", return_value=ImdbMetadata(title=movie.title, year=1984, provider="tmdb")):
+                builder.apply_imdb_metadata(movie)
+            with patch.object(builder, "lookup_imdb_id_by_title", return_value="tt0002026") as lookup:
+                with patch.object(builder, "fetch_imdb_metadata", return_value=ImdbMetadata(title=movie.title, year=2026, provider="tmdb", poster="https://image.tmdb.org/t/p/w500/poster.jpg")):
+                    builder.refresh_catalog_posters({"recent": [movie]})
+            lookup.assert_called_once_with("Source title", 2026)
+            self.assertEqual(movie.id, "tt0002026")
+            self.assertEqual(movie.imdb_id, "tt0002026")
+            self.assertEqual(movie.year, 2026)
+        finally:
+            builder.close()
+
+    def test_tmdb_discovery_rejects_reissues_old_years_vod_and_foreign_upcoming(self) -> None:
+        builder = build_catalog.GuideRapideBuilder(config=replace(build_catalog.BuildConfig.from_env(), metadata_provider="tmdb", tmdb_api_key="dummy"))
+        try:
+            today = datetime.now(timezone.utc).date()
+            recent = (today - timedelta(days=5)).isoformat()
+            future = (today + timedelta(days=20)).isoformat()
+            def fetch(path: str, params: dict | None = None, **kwargs: object) -> dict:
+                if path == "/discover/movie":
+                    ids = [1, 2, 3] if (params or {}).get("sort_by") == "release_date.desc" else [4]
+                    return {"total_pages": 1, "results": [{"id": film_id, "title": "Regional reissue", "release_date": recent} for film_id in ids]}
+                film_id = int(path.split("/")[2])
+                if path.endswith("/release_dates"):
+                    dates = [{"type": 4 if film_id == 3 else 5, "release_date": future if film_id == 4 else recent}]
+                    if film_id == 2:
+                        dates.append({"type": 5, "release_date": "2024-01-01"})
+                    return {"results": [{"iso_3166_1": "FR", "release_dates": dates}]}
+                return {"title": "Regional reissue", "release_date": "1984-01-01" if film_id == 1 else "2026-01-01", "production_countries": [{"name": "United States" if film_id == 4 else "France"}]}
+            with patch.object(builder, "fetch_tmdb_json", side_effect=fetch):
+                self.assertEqual(builder.discover_tmdb_physical_movies(), [])
+        finally:
+            builder.close()
+
+    def test_source_year_is_not_guessed_from_copyright_or_dvd_date(self) -> None:
+        builder = build_catalog.GuideRapideBuilder()
+        try:
+            with patch.object(builder, "lookup_imdb_id_by_title") as lookup:
+                movie = builder.parse_movie(1, "https://www.guide-rapide.com/film-1.html", "<h1>Source title</h1><p>Copyright 1984</p><p>Date vente dvd: 1 août 2026</p>")
+            self.assertIsNotNone(movie)
+            self.assertIsNone(movie.year)
+            lookup.assert_not_called()
+        finally:
+            builder.close()
+
+    def test_cache_backed_incremental_build_removes_excluded_metadata(self) -> None:
+        today = datetime.now(timezone.utc).date()
+        past = (today - timedelta(days=5)).isoformat()
+        future = (today + timedelta(days=20)).isoformat()
+        base = replace(self.make_movie(poster="https://image.tmdb.org/t/p/w500/poster.jpg"), physical_release_date=past, dvd_release_date=past, released=past, metadata_source="tmdb", trailer_url="https://www.youtube.com/watch?v=trailer-1")
+        fixtures = [
+            base,
+            replace(base, id="tt0000002", imdb_id="tt0000002", guide_rapide_id=2, production_countries=["United States"], trailer_url=""),
+            replace(base, id="tt0000003", imdb_id="tt0000003", guide_rapide_id=3, physical_release_date=future, dvd_release_date=future, released=future, trailer_url=""),
+            replace(base, id="tt0000004", imdb_id="tt0000004", guide_rapide_id=4, year=1984),
+            replace(base, id="tt0000005", imdb_id="tt0000005", guide_rapide_id=5, physical_release_date="2024-01-01", dvd_release_date="2024-01-01", released="2024-01-01"),
+            replace(base, id="tt0000006", imdb_id="tt0000006", guide_rapide_id=6, physical_release_date=future, dvd_release_date=future, released=future, production_countries=["United States"]),
+        ]
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            root = Path(temporary)
+            site = root / "site"
+            stale_meta = site / "meta" / "movie" / "tt0000004.json"
+            build_catalog.write_json(stale_meta, {"meta": {"id": "tt0000004"}})
+            for module, name, path in (
+                (catalog_builder, "OUTPUT_DIR", site), (catalog_output, "OUTPUT_DIR", site),
+                (catalog_source, "MOVIE_CACHE_DIR", root / "movies"),
+                (catalog_source, "IMDB_CACHE_DIR", root / "imdb"), (catalog_builder, "IMDB_CACHE_DIR", root / "imdb"),
+                (catalog_builder, "STATE_FILE", root / "state.json"), (catalog_output, "STATE_FILE", root / "state.json"),
+            ):
+                stack.enter_context(patch.object(module, name, path))
+            config = replace(build_catalog.BuildConfig.from_env(), discovery_mode="incremental", enable_tmdb_physical_discovery=False, metadata_backfill_mode="off", enable_imdb_suggestion_fallback=False, enable_imdb_html_fallback=False, tmdb_api_key="", tmdb_access_token="", max_country_backfill_per_run=0)
+            builder = build_catalog.GuideRapideBuilder(config=config)
+            stack.callback(builder.close)
+            for movie in fixtures:
+                builder.write_cached_movie(movie)
+            stack.enter_context(patch.object(builder, "discover_film_urls", return_value={}))
+            fetch = stack.enter_context(patch.object(builder, "fetch_url", side_effect=AssertionError("Unexpected network request")))
+            builder.build()
+            fetch.assert_not_called()
+            self.assertEqual({path.stem for path in (site / "meta" / "movie").glob("*.json")}, {"tt1234567", "tt0000002", "tt0000003"})
+            self.assertFalse(stale_meta.exists())
+            self.assertEqual(len(list((root / "movies").glob("*.json"))), 6)
+            french = json.loads((site / "catalog" / "movie" / "dvd-12-mois-production-francaise.json").read_text(encoding="utf-8"))
+            self.assertEqual([item["id"] for item in french["metas"]], ["tt1234567"])
+            upcoming = json.loads((site / "catalog" / "movie" / "prochaines-sorties.json").read_text(encoding="utf-8"))
+            self.assertEqual([item["id"] for item in upcoming["metas"]], ["tt0000003"])
+            self.assertEqual(builder.metadata_api_requests, 0)
+
+    def test_cached_digital_date_is_repaired_without_rediscovery(self) -> None:
+        builder = build_catalog.GuideRapideBuilder()
+        try:
+            movie = replace(self.make_movie(), release_type="digital", physical_release_date="2026-08-20", release_text="DVD: 1 août 2026 | TMDB releases: Physical: 2026-08-25 | Digital: 2026-08-20")
+            builder.write_cached_movie(movie)
+            with patch.object(builder, "apply_imdb_metadata", return_value=False):
+                loaded = builder.load_movies({}, max_movie_fetch_per_run=0)
+            self.assertEqual(loaded[0].physical_release_date, "2026-08-01")
+            self.assertEqual(loaded[0].release_type, "dvd")
+            digital_only = replace(movie, release_text="TMDB releases: Digital: 2026-08-20")
+            builder.restore_cached_physical_release(digital_only)
+            self.assertFalse(digital_only.physical_available)
+            self.assertEqual(digital_only.physical_release_date, "")
+        finally:
+            builder.close()
+
+    def test_rss_poll_uses_network_and_bad_feed_falls_back_to_archives(self) -> None:
+        builder = build_catalog.GuideRapideBuilder()
+        try:
+            with patch.object(builder, "fetch_url", return_value="<rss/>") as fetch:
+                self.assertEqual(builder.fetch_archive_page(catalog_source.RSS_URL), "<rss/>")
+            fetch.assert_called_once_with(catalog_source.RSS_URL)
+            profile = {"mode": "incremental", "full_scan": False, "max_archive_pages": 2, "max_movie_fetch_per_run": 1}
+            with patch.object(builder, "fetch_archive_page", side_effect=["broken XML", '<a href="film-7.html">Film</a>']):
+                self.assertEqual(builder.discover_film_urls(profile), {7: "https://www.guide-rapide.com/film-7.html"})
+        finally:
+            builder.close()
+
+    def test_tmdb_imdb_lookup_prefers_exact_year_and_rejects_ambiguity(self) -> None:
+        builder = build_catalog.GuideRapideBuilder(config=replace(build_catalog.BuildConfig.from_env(), metadata_provider="tmdb", tmdb_api_key="dummy"))
+        try:
+            results = [
+                {"id": 1, "title": "Source title", "release_date": "2025-01-01"},
+                {"id": 2, "title": "Source title", "release_date": "2026-01-01"},
+                {"id": 3, "title": "Source title sequel", "release_date": "2026-01-01"},
+            ]
+            def fetch(path: str, **kwargs: object) -> dict:
+                return {"results": results} if path == "/search/movie" else {"imdb_id": "tt0000002"}
+            with patch.object(builder, "fetch_tmdb_json", side_effect=fetch) as request:
+                self.assertEqual(builder.lookup_imdb_id_via_tmdb("Source title", 2026), "tt0000002")
+                self.assertEqual(request.call_args_list[-1].args[0], "/movie/2/external_ids")
+            builder.imdb_cache.clear()
+            results.append({"id": 4, "title": "Source title", "release_date": "2026-02-01"})
+            with patch.object(builder, "fetch_tmdb_json", side_effect=fetch) as request:
+                self.assertEqual(builder.lookup_imdb_id_via_tmdb("Source title", 2026), "")
+                self.assertEqual(request.call_count, 1)
+        finally:
+            builder.close()
+
+    def test_omdb_title_lookup_checks_movie_type_year_and_title(self) -> None:
+        builder = build_catalog.GuideRapideBuilder(config=replace(build_catalog.BuildConfig.from_env(), metadata_provider="omdb", omdb_api_key="dummy"))
+        try:
+            payload = {"Response": "True", "Title": "Source title", "Type": "movie", "Year": "2026", "imdbID": "tt1234567"}
+            for changes in ({"Year": "1984"}, {"Type": "series"}, {"Title": "Source title sequel"}, {"Year": "N/A"}):
+                with self.subTest(changes=changes), patch.object(builder, "fetch_omdb_json_with_key_fallback", return_value={**payload, **changes}):
+                    self.assertEqual(builder.lookup_imdb_id_via_omdb("Source title", 2026), "")
+            with patch.object(builder, "fetch_omdb_json_with_key_fallback", return_value=payload) as fetch:
+                self.assertEqual(builder.lookup_imdb_id_via_omdb("Source title", 2026), "tt1234567")
+                self.assertEqual(fetch.call_args.kwargs["params"]["type"], "movie")
+        finally:
+            builder.close()
+
+    def test_imdb_suggestions_require_a_unique_movie_and_known_year(self) -> None:
+        builder = build_catalog.GuideRapideBuilder()
+        try:
+            candidates = [
+                {"id": "tt0000001", "l": "Source title", "y": 1984, "qid": "movie"},
+                {"id": "tt0000002", "l": "Source title", "y": 2026, "qid": "tvSeries"},
+                {"id": "tt0000003", "l": "Source title", "qid": "movie"},
+                {"id": "tt0000004", "l": "Source title", "y": 2026, "qid": "movie"},
+            ]
+            with patch.object(builder, "lookup_imdb_id_via_omdb", return_value=""), patch.object(builder, "lookup_imdb_id_via_tmdb", return_value=""), patch.object(builder, "fetch_url", return_value=json.dumps({"d": candidates})):
+                self.assertEqual(builder.lookup_imdb_id_by_title("Source title", 2026), "tt0000004")
+            builder.imdb_cache.clear()
+            candidates.append({"id": "tt0000005", "l": "Source title", "y": 2026, "qid": "movie"})
+            with patch.object(builder, "lookup_imdb_id_via_omdb", return_value=""), patch.object(builder, "lookup_imdb_id_via_tmdb", return_value=""), patch.object(builder, "fetch_url", return_value=json.dumps({"d": candidates})):
+                self.assertEqual(builder.lookup_imdb_id_by_title("Source title", 2026), "")
+        finally:
+            builder.close()
+
+    def test_catalogs_exclude_old_films_even_with_recent_dvd_reissues(self) -> None:
+        builder = build_catalog.GuideRapideBuilder()
+        try:
+            today = datetime.now(timezone.utc).date()
+            recent = replace(self.make_movie(), year=2024, physical_release_date=(today - timedelta(days=5)).isoformat())
+            old = replace(recent, id="tt0001984", year=1984)
+            before_cutoff = replace(recent, id="tt0002023", year=2023)
+            unknown = replace(recent, id="tt0000000", year=None)
+            expired = replace(recent, id="tt0000005", physical_release_date=subtract_months(today, 12).isoformat())
+            expired.physical_release_date = (datetime.fromisoformat(expired.physical_release_date).date() - timedelta(days=1)).isoformat()
+            _, catalogs = builder.build_catalogs([recent, old, before_cutoff, unknown, expired])
+            self.assertEqual(catalogs["dvd-12-mois-production-francaise"], [recent])
+        finally:
+            builder.close()
+
+    def test_tmdb_imdb_lookup_rejects_partial_titles_and_missing_years(self) -> None:
+        builder = build_catalog.GuideRapideBuilder(config=replace(build_catalog.BuildConfig.from_env(), metadata_provider="tmdb", tmdb_api_key="dummy"))
+        try:
+            results = [
+                {"id": 1, "title": "Source title sequel", "release_date": "2026-01-01"},
+                {"id": 2, "title": "Source title", "release_date": "1984-01-01"},
+                {"id": 3, "title": "Source title", "release_date": ""},
+            ]
+            def fetch(path: str, **kwargs: object) -> dict:
+                return {"results": results} if path == "/search/movie" else {"imdb_id": "tt0001984"}
+            with patch.object(builder, "fetch_tmdb_json", side_effect=fetch):
+                self.assertEqual(builder.lookup_imdb_id_via_tmdb("Source title", 2026), "")
+        finally:
+            builder.close()
+
+    def test_imdb_lookup_does_not_reuse_unvalidated_legacy_title_cache(self) -> None:
+        builder = build_catalog.GuideRapideBuilder(config=replace(build_catalog.BuildConfig.from_env(), metadata_provider="tmdb", tmdb_api_key="dummy"))
+        try:
+            builder.imdb_cache["tmdb_search::source title::2026"] = {"imdb_id": "tt0001984"}
+            with patch.object(builder, "fetch_tmdb_json", return_value={"results": []}):
+                self.assertEqual(builder.lookup_imdb_id_via_tmdb("Source title", 2026), "")
+        finally:
+            builder.close()
+
+    def test_provider_metadata_cannot_replace_a_recent_movie_with_an_old_homonym(self) -> None:
+        builder = build_catalog.GuideRapideBuilder()
+        try:
+            movie = self.make_movie()
+            with patch.object(builder, "fetch_imdb_metadata", return_value=ImdbMetadata(title="Source title", year=1984, provider="tmdb")):
+                builder.apply_imdb_metadata(movie)
+            self.assertEqual(movie.year, 2026)
+            self.assertEqual(movie.imdb_id, "")
+            self.assertEqual(movie.id, "gr-film-1")
+        finally:
+            builder.close()
+
+    def test_upcoming_catalog_only_contains_french_physical_releases(self) -> None:
+        builder = build_catalog.GuideRapideBuilder()
+        try:
+            future = (datetime.now(timezone.utc).date() + timedelta(days=10)).isoformat()
+            french = replace(self.make_movie(), physical_release_date=future)
+            international = replace(french, id="tt0000002", production_countries=["United States"])
+            unknown = replace(french, id="tt0000003", production_countries=[])
+            digital = replace(french, id="tt0000004", release_type="digital")
+            _, catalogs = builder.build_catalogs([french, international, unknown, digital])
+            self.assertEqual(catalogs["prochaines-sorties"], [french])
+        finally:
+            builder.close()
+
+    def test_french_production_requires_a_country_not_a_substring(self) -> None:
+        builder = build_catalog.GuideRapideBuilder()
+        try:
+            for countries in (["France"], ["FR"], ["français"], ["Belgique / France"]):
+                with self.subTest(countries=countries):
+                    self.assertTrue(builder.is_french_production(replace(self.make_movie(), production_countries=countries)))
+            for countries in ([], ["United States"], ["Franceville"], ["French Polynesia"]):
+                with self.subTest(countries=countries):
+                    self.assertFalse(builder.is_french_production(replace(self.make_movie(), production_countries=countries)))
+        finally:
+            builder.close()
+
+    def test_rss_is_discovered_before_archives_even_with_one_page_budget(self) -> None:
+        builder = build_catalog.GuideRapideBuilder()
+        try:
+            rss = '<rss><channel><item><link>https://www.guide-rapide.com/film-2.html</link></item></channel></rss>'
+            profile = {"mode": "incremental", "full_scan": False, "max_archive_pages": 1, "max_movie_fetch_per_run": 1}
+            with patch.object(builder, "fetch_archive_page", return_value=rss) as fetch:
+                discovered = builder.discover_film_urls(profile)
+            self.assertEqual(discovered, {2: "https://www.guide-rapide.com/film-2.html"})
+            self.assertEqual(fetch.call_args_list[0].args[0], catalog_source.RSS_URL)
+        finally:
+            builder.close()
+
+    def test_rss_movies_get_the_fetch_budget_before_higher_archive_ids(self) -> None:
+        builder = build_catalog.GuideRapideBuilder()
+        try:
+            rss = '<rss><channel><item><link>https://www.guide-rapide.com/film-2.html</link></item></channel></rss>'
+            archive = '<a href="film-999.html">Archive</a>'
+            profile = {"mode": "incremental", "full_scan": False, "max_archive_pages": 2, "max_movie_fetch_per_run": 1}
+            with patch.object(builder, "fetch_archive_page", side_effect=[rss, archive]):
+                discovered = builder.discover_film_urls(profile)
+            with tempfile.TemporaryDirectory() as temporary, patch.object(catalog_source, "MOVIE_CACHE_DIR", Path(temporary)):
+                with patch.object(builder, "fetch_url", return_value="<html></html>") as fetch:
+                    with patch.object(builder, "parse_movie", return_value=None):
+                        builder.load_movies(discovered, max_movie_fetch_per_run=1)
+            self.assertEqual(fetch.call_args_list[0].args[0], "https://www.guide-rapide.com/film-2.html")
+        finally:
+            builder.close()
+
+    def test_tmdb_physical_release_never_uses_digital_or_tv_dates(self) -> None:
+        builder = build_catalog.GuideRapideBuilder()
+        try:
+            self.assertEqual(builder.tmdb_primary_release("2026-08-25", "2026-08-20", "2026-08-01"), ("physical", "2026-08-25"))
+            self.assertEqual(builder.tmdb_primary_release("", "2026-08-20", "2026-08-01"), ("", ""))
+        finally:
+            builder.close()
+
     def make_movie(self, poster: str = "") -> Movie:
         return Movie(
             id="tt1234567",
@@ -563,8 +857,9 @@ class BuildCatalogTests(unittest.TestCase):
                     title = "Recent Film" if tmdb_id == 101 else "Upcoming Film"
                     return {
                         "title": title,
+                        "release_date": "2026-01-01",
                         "imdb_id": f"tt{tmdb_id:07d}",
-                        "production_countries": [{"name": "United States"}],
+                        "production_countries": [{"name": "United States" if tmdb_id == 101 else "France"}],
                         "genres": [{"name": "Drama"}],
                         "credits": {"cast": [{"name": "Actor One"}], "crew": []},
                         "videos": {
@@ -593,7 +888,8 @@ class BuildCatalogTests(unittest.TestCase):
                 "release_date.asc",
             ])
             self.assertTrue(all(query["region"] == "FR" for query in queries))
-            self.assertTrue(all(query["with_release_type"] == "5|4|6" for query in queries))
+            self.assertTrue(all(query["with_release_type"] == "5" for query in queries))
+            self.assertTrue(all(query["primary_release_date.gte"] == "2024-01-01" for query in queries))
             self.assertEqual(
                 (queries[0]["release_date.gte"], queries[0]["release_date.lte"]),
                 (subtract_months(today, 24).isoformat(), (today - timedelta(days=1)).isoformat()),
@@ -602,7 +898,8 @@ class BuildCatalogTests(unittest.TestCase):
                 (queries[1]["release_date.gte"], queries[1]["release_date.lte"]),
                 (today.isoformat(), add_months(today, 24).isoformat()),
             )
-            self.assertTrue(all("with_origin_country" not in query for query in queries))
+            self.assertNotIn("with_origin_country", queries[0])
+            self.assertEqual(queries[1]["with_origin_country"], "FR")
             self.assertEqual(movies[0].production_countries, ["United States"])
             self.assertEqual(movies[0].actors, ["Actor One"])
             self.assertEqual(
@@ -693,7 +990,7 @@ class BuildCatalogTests(unittest.TestCase):
             self.assertEqual((target / "new.txt").read_text(encoding="utf-8"), "new")
             self.assertFalse((target / "old.txt").exists())
 
-    def test_tmdb_merge_overrides_physical_release_and_keeps_cinema_date(self) -> None:
+    def test_tmdb_merge_preserves_guide_physical_release_and_adds_cinema_date(self) -> None:
         builder = build_catalog.GuideRapideBuilder()
         try:
             base = self.make_movie()
@@ -709,15 +1006,15 @@ class BuildCatalogTests(unittest.TestCase):
             changed = builder.merge_tmdb_movie_data(base, tmdb)
 
             self.assertTrue(changed)
-            self.assertEqual(base.physical_release_date, "2026-08-12")
-            self.assertEqual(base.released, "2026-08-12")
+            self.assertEqual(base.physical_release_date, "2026-08-01")
+            self.assertEqual(base.released, "2026-08-01")
             self.assertEqual(base.cinema_release_date, "2026-05-04")
             self.assertEqual(base.tmdb_id, 123)
             self.assertIn("TMDB", base.release_text)
         finally:
             builder.close()
 
-    def test_tmdb_release_refresh_updates_existing_movie_dates(self) -> None:
+    def test_tmdb_release_refresh_repairs_digital_date_using_physical_date(self) -> None:
         config = replace(
             build_catalog.BuildConfig.from_env(),
             tmdb_api_key="dummy-tmdb",
@@ -726,6 +1023,8 @@ class BuildCatalogTests(unittest.TestCase):
         try:
             movie = self.make_movie()
             movie.tmdb_id = 999
+            movie.source_url = "https://www.themoviedb.org/movie/999"
+            movie.release_type = "digital"
             movie.release_text = "DVD: 1 août 2026"
             movie.cinema_release_date = ""
 
@@ -756,16 +1055,16 @@ class BuildCatalogTests(unittest.TestCase):
 
             self.assertEqual(checked, 1)
             self.assertEqual(updated, 1)
-            self.assertEqual(movie.physical_release_date, "2026-08-20")
-            self.assertEqual(movie.released, "2026-08-20")
-            self.assertEqual(movie.release_type, "digital")
+            self.assertEqual(movie.physical_release_date, "2026-08-25")
+            self.assertEqual(movie.released, "2026-08-25")
+            self.assertEqual(movie.release_type, "physical")
             self.assertEqual(movie.cinema_release_date, "2026-05-11")
             self.assertIn("TMDB releases", movie.release_text)
             self.assertTrue(fetch_tmdb.called)
         finally:
             builder.close()
 
-    def test_tmdb_release_refresh_picks_lowest_date_across_types_4_5_6(self) -> None:
+    def test_tmdb_release_refresh_only_picks_type_5(self) -> None:
         config = replace(
             build_catalog.BuildConfig.from_env(),
             tmdb_api_key="dummy-tmdb",
@@ -774,6 +1073,8 @@ class BuildCatalogTests(unittest.TestCase):
         try:
             movie = self.make_movie()
             movie.tmdb_id = 999
+            movie.source_url = "https://www.themoviedb.org/movie/999"
+            movie.release_type = "physical"
 
             release_payload = {
                 "results": [

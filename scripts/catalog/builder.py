@@ -68,6 +68,7 @@ class GuideRapideBuilder(HttpMixin, MetadataMixin, SourceMixin, ParserMixin, Out
         self.last_http_status: Optional[int] = None
         self.guide_rapide_consecutive_failures = 0
         self.guide_rapide_circuit_open = False
+        self.rss_film_ids: set[int] = set()
 
         self.state = read_json(STATE_FILE, default={"movies": {}, "last_run": ""})
         if not isinstance(self.state, dict):
@@ -144,9 +145,9 @@ class GuideRapideBuilder(HttpMixin, MetadataMixin, SourceMixin, ParserMixin, Out
         physical_movies = list(deduped_by_id.values())
 
         catalog_defs, catalogs = self.build_catalogs(physical_movies)
-        refresh_targets = dict(catalogs)
-        refresh_targets["__all_physical_movies__"] = physical_movies
-        refreshed_posters, metadata_api_lookups = self.refresh_catalog_posters(refresh_targets)
+        published_ids = {movie.id for entries in catalogs.values() for movie in entries}
+        physical_movies = [movie for movie in physical_movies if movie.id in published_ids]
+        refreshed_posters, metadata_api_lookups = self.refresh_catalog_posters(catalogs)
 
         # Persist refreshed IMDb metadata cache before output validation.
         # This prevents repeated misses across runs when strict validation fails.

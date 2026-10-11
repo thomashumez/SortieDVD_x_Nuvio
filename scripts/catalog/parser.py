@@ -233,8 +233,9 @@ class ParserMixin:
 
     def is_french_production(self, movie: Movie) -> bool:
         for country in movie.production_countries:
-            normalized = strip_accents(country).lower()
-            if "france" in normalized or "francais" in normalized:
+            normalized = strip_accents(country).lower().strip()
+            countries = re.split(r"\s*(?:[,/|;+&]|\bet\b)\s*", normalized)
+            if any(part in {"fr", "france", "francais", "francaise", "french"} for part in countries):
                 return True
         return False
 
@@ -256,7 +257,7 @@ class ParserMixin:
 
         year_match = re.search(r"(?:Film r[ée]alis[ée]? en|Film DTV,?)\s*<strong>(\d{4})</strong>", raw_html, re.IGNORECASE)
         if not year_match:
-            year_match = re.search(r"\b(19\d{2}|20\d{2})\b", text_blob)
+            year_match = re.search(r"(?:Film r[ée]alis[ée]? en|Film DTV,?)\s+(\d{4})\b", text_blob, re.IGNORECASE)
         year = int(year_match.group(1)) if year_match else None
 
         dvd_dt, bluray_dt, release_text = self.extract_release_dates(soup, raw_html)
@@ -278,7 +279,7 @@ class ParserMixin:
 
         rating, voters = self.extract_rating(soup)
         imdb_id = self.extract_imdb_id(soup)
-        if not imdb_id:
+        if not imdb_id and year is not None and year >= self.config.min_movie_year:
             imdb_id = self.lookup_imdb_id_by_title(title, year)
 
         movie = Movie(
@@ -318,6 +319,6 @@ class ParserMixin:
 
         # Only exported physical movies need provider enrichment. This keeps
         # the OMDb request budget focused on the catalog that will be published.
-        if movie.physical_available:
+        if movie.physical_available and year is not None and year >= self.config.min_movie_year:
             self.apply_imdb_metadata(movie)
         return movie

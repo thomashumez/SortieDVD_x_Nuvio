@@ -148,6 +148,7 @@ class BuildConfig:
     enable_tmdb_physical_discovery: bool
     tmdb_discovery_past_months: int
     tmdb_discovery_future_months: int
+    min_movie_year: int = 2024
 
     @classmethod
     def from_env(cls) -> "BuildConfig":
@@ -186,6 +187,7 @@ class BuildConfig:
             ),
             enable_imdb_html_fallback=env_bool("GR_ENABLE_IMDB_HTML_FALLBACK", False),
             enable_tmdb_physical_discovery=env_bool("GR_ENABLE_TMDB_PHYSICAL_DISCOVERY", True),
-            tmdb_discovery_past_months=env_int("GR_TMDB_DISCOVERY_PAST_MONTHS", 24),
-            tmdb_discovery_future_months=env_int("GR_TMDB_DISCOVERY_FUTURE_MONTHS", 24),
+            tmdb_discovery_past_months=env_int("GR_TMDB_DISCOVERY_PAST_MONTHS", 12),
+            tmdb_discovery_future_months=env_int("GR_TMDB_DISCOVERY_FUTURE_MONTHS", 12),
+            min_movie_year=env_int("GR_MIN_MOVIE_YEAR", 2024, minimum=1900),
         )

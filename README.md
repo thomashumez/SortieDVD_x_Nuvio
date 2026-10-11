@@ -7,7 +7,7 @@ This repository builds a fully static Nuvio/Stremio-compatible addon from public
 - https://www.guide-rapide.com/accueil.html
 - https://www.guide-rapide.com/fluxrss.xml
 
-RSS is only used for discovery. DVD/Blu-ray release dates and the source link are parsed from movie pages.
+The RSS feed is fetched first on every run, before archive pages. Feed movies get priority within the movie-fetch budget, including when their Guide-Rapide IDs are lower than archive IDs. Archives supplement the feed and remain the fallback when it is empty or unavailable. DVD/Blu-ray release dates and the source link are parsed from movie pages.
 
 Guide-Rapide is not used as a movie-artwork or metadata provider. The builder uses OMDb for movie metadata and posters:
 
@@ -37,7 +37,11 @@ Main catalogs:
 
 - DVD 12 mois - Production francaise (`dvd-12-mois-production-francaise`)
 - DVD 12 mois - International (`dvd-12-mois-international`)
-- Prochaines sorties (`prochaines-sorties`) when future physical release dates are present
+- Prochaines sorties (`prochaines-sorties`): French productions and co-productions with a physical release within the next 12 months
+
+Only movies made in 2024 or later are eligible (`GR_MIN_MOVIE_YEAR`, default `2024`). Unknown production years are excluded. Already-released catalogs retain only physical releases from the last 12 months; VOD/TV dates do not qualify. Historical and excluded movie metadata files are removed from the generated site during the next atomic rebuild, while the crawler cache is retained.
+
+IMDb IDs are taken from movie-page links when available. Title-based lookup through OMDb, TMDB external IDs, or the optional IMDb suggestion fallback requires an exact normalized title and a known year within one year of the source year. Ambiguous TMDB/IMDb results are rejected. Legacy title-search cache entries are ignored, and metadata from an incompatible year cannot replace the source movie with an old homonym.
 
 ## Local run
 
@@ -210,10 +214,10 @@ The production workflow uses TMDB for discovery and metadata, so one of these se
 
 TMDB discovery coverage:
 
-- Searches French regional releases from all production countries, not only French-made films.
-- Scans French releases from the past 24 months and upcoming releases through the next 24 months, in separate searches.
+- Searches physical releases in France; upcoming films must also be French productions or co-productions.
+- Scans the past 12 months and the next 12 months by default, in separate searches. Original film dates from TMDB details, rather than regional reissue dates, enforce the 2024 production-year cutoff.
 - Reads every page returned by TMDB, without a per-run movie cap; TMDB accepts up to 500 pages per query.
-- Searches physical releases first and retains digital and TV release dates as fallbacks.
+- Requires a physical release (type `5`); digital and TV releases are not DVD/Blu-ray fallbacks. Guide-Rapide physical dates take precedence for its movie pages, and older caches that used VOD/TV dates are repaired when loaded.
 
 Final manifest URL format:
 

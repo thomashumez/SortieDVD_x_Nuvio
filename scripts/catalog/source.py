@@ -30,6 +30,7 @@ from .utils import (
     atomic_write_text,
     log,
     normalize_text,
+    parse_french_date,
     parse_iso_date,
     parse_timestamp,
     read_json,
@@ -47,6 +48,9 @@ class SourceMixin:
         return hashlib.sha1(url.encode("utf-8")).hexdigest()
 
     def fetch_archive_page(self, url: str) -> Optional[str]:
+        # Poll the feed each run; archive pages can keep their longer cache TTL.
+        if url == RSS_URL:
+            return self.fetch_url(url)
         key = self.cache_key(url)
         html_path = PAGE_CACHE_DIR / f"{key}.html"
         meta_path = PAGE_CACHE_DIR / f"{key}.json"
@@ -74,9 +78,9 @@ class SourceMixin:
 
     def build_seed_urls(self, full_scan: bool) -> list[str]:
         seeds = [
+            RSS_URL,
             urljoin(BASE_URL, "accueil.html"),
             urljoin(BASE_URL, "accueil-actualite-dvd-vod-bluray-a-la-une-note.html"),
-            RSS_URL,
         ]
 
         if not full_scan:
@@ -192,6 +196,7 @@ class SourceMixin:
         queue = deque(self.build_seed_urls(full_scan=full_scan))
         visited: set[str] = set()
         film_urls: dict[int, str] = {}
+        self.rss_film_ids = set()
 
         processed = 0
         while queue and processed < max_archive_pages:
@@ -213,7 +218,10 @@ class SourceMixin:
                 continue
 
             if url.lower().endswith("fluxrss.xml"):
-                film_urls.update(self.extract_movie_links_from_rss(html))
+                rss_links = self.extract_movie_links_from_rss(html)
+                self.rss_film_ids.update(rss_links)
+                film_urls.update(rss_links)
+                log(f"[{self.elapsed()}] RSS discovery: {len(rss_links)} movie links (priority)")
                 continue
 
             soup = BeautifulSoup(html, "lxml")
@@ -303,9 +311,42 @@ class SourceMixin:
         payload["poster"] = normalize_provider_image_url(str(payload.get("poster") or ""))
 
         try:
-            return Movie(**payload)
+            movie = Movie(**payload)
         except TypeError:
             return None
+        self.restore_cached_physical_release(movie)
+        return movie
+
+    def restore_cached_physical_release(self, movie: Movie) -> None:
+        """Repair caches written when TMDB digital/TV dates replaced DVD facts."""
+        if "TMDB" not in movie.release_text and movie.release_type not in {"digital", "tv"}:
+            return
+
+        source_dates: dict[str, str] = {}
+        for kind, label in (("dvd", r"DVD(?:\s*\+\s*Blu-ray)?"), ("bluray", r"Blu-ray")):
+            match = re.search(rf"(?:^|\|)\s*{label}:\s*([^|]+)", movie.release_text, re.IGNORECASE)
+            parsed = parse_french_date(match.group(1)) if match else None
+            if parsed:
+                source_dates[kind] = parsed.date().isoformat()
+                if kind == "dvd" and match and "blu-ray" in match.group(0).lower():
+                    source_dates["bluray"] = source_dates[kind]
+        if source_dates:
+            movie.dvd_release_date = source_dates.get("dvd", "")
+            movie.bluray_release_date = source_dates.get("bluray", "")
+            movie.release_type = "dvd+bluray" if len(source_dates) == 2 else next(iter(source_dates))
+            physical_date = min(source_dates.values())
+        elif movie.release_type in {"dvd", "bluray", "dvd+bluray"}:
+            dates = [day for day in (movie.dvd_release_date, movie.bluray_release_date) if day]
+            physical_date = min(dates) if dates else ""
+        else:
+            match = re.search(r"\bPhysical(?:\s*\(TMDB FR\))?:\s*(\d{4}-\d{2}-\d{2})", movie.release_text)
+            physical_date = match.group(1) if match else ""
+            movie.dvd_release_date = physical_date
+            movie.bluray_release_date = physical_date
+            movie.release_type = "physical" if physical_date else ""
+        movie.physical_release_date = physical_date
+        movie.released = physical_date
+        movie.physical_available = bool(physical_date)
 
     def write_cached_movie(self, movie: Movie) -> None:
         MOVIE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -366,37 +407,20 @@ class SourceMixin:
 
         # Keep known cached movies even if not rediscovered this run.
         for movie_file in MOVIE_CACHE_DIR.glob("film-*.json"):
-            payload = read_json(movie_file, default=None)
-            if not isinstance(payload, dict):
-                continue
-            payload.setdefault("production_countries", [])
-            payload.setdefault("writers", [])
-            payload.setdefault("production_companies", [])
-            payload.setdefault("critic_ratings", {})
-            payload.setdefault("content_rating", "")
-            payload.setdefault("box_office", "")
-            payload.setdefault("awards", "")
-            payload.setdefault("metascore", "")
-            payload.setdefault("tmdb_id", None)
-            payload.setdefault("physical_release_date", "")
-            payload.setdefault("cinema_release_date", "")
-            if not payload.get("physical_release_date"):
-                payload["physical_release_date"] = (
-                    str(payload.get("released") or "")
-                    or str(payload.get("dvd_release_date") or "")
-                    or str(payload.get("bluray_release_date") or "")
-                )
-            payload["poster"] = normalize_provider_image_url(str(payload.get("poster") or ""))
-            try:
-                cached = Movie(**payload)
-            except TypeError:
+            match = re.fullmatch(r"film-(\d+)", movie_file.stem)
+            cached = self.read_cached_movie(int(match.group(1))) if match else None
+            if cached is None:
                 continue
             self.ensure_canonical_id(cached)
             if self.apply_imdb_metadata(cached, allow_network=False):
                 imdb_rehydrated_cache_count += 1
             movies[cached.guide_rapide_id] = cached
 
-        for film_id, url in sorted(discovered_urls.items(), reverse=True):
+        for film_id, url in sorted(
+            discovered_urls.items(),
+            key=lambda item: (item[0] in self.rss_film_ids, item[0]),
+            reverse=True,
+        ):
             cached = self.read_cached_movie(film_id)
             if cached and not self.should_recheck_movie(film_id):
                 cached_fresh_hits += 1
@@ -498,6 +522,8 @@ class SourceMixin:
                 if len(release_raw) < 10:
                     continue
                 day = release_raw[:10]
+                if parse_iso_date(day) is None:
+                    continue
                 release_type = release.get("type")
                 in_window = True
                 if date_from_iso and day < date_from_iso:
@@ -521,15 +547,7 @@ class SourceMixin:
         return physical, digital, tv, cinema
 
     def tmdb_primary_release(self, physical_date: str, digital_date: str, tv_date: str) -> tuple[str, str]:
-        candidates = [
-            ("physical", physical_date),
-            ("digital", digital_date),
-            ("tv", tv_date),
-        ]
-        available = [(kind, day) for kind, day in candidates if day]
-        if not available:
-            return "", ""
-        return min(available, key=lambda item: item[1])
+        return ("physical", physical_date) if physical_date else ("", "")
 
     def tmdb_release_text(self, physical_date: str, digital_date: str, tv_date: str) -> str:
         chunks: list[str] = []
@@ -598,6 +616,8 @@ class SourceMixin:
         mode_label = "full" if full_scan else "incremental"
 
         for movie in movies:
+            if movie.year is None or movie.year < self.config.min_movie_year:
+                continue
             if not full_scan:
                 # Incremental runs refresh TMDB only for "prochaines sorties"
                 # and entries that still have no release date.
@@ -643,14 +663,16 @@ class SourceMixin:
                 movie.tmdb_id = tmdb_id
                 changed = True
 
-            if selected_release_date and movie.physical_release_date != selected_release_date:
+            # Guide-Rapide DVD/Blu-ray facts take precedence over TMDB.
+            guide_physical = self.is_internal(movie.source_url) and movie.release_type in {"dvd", "bluray", "dvd+bluray"}
+            if not guide_physical and selected_release_date and movie.physical_release_date != selected_release_date:
                 movie.physical_release_date = selected_release_date
                 movie.released = selected_release_date
                 movie.dvd_release_date = selected_release_date
                 movie.bluray_release_date = selected_release_date
                 changed = True
 
-            if selected_release_type and movie.release_type != selected_release_type:
+            if not guide_physical and selected_release_type and movie.release_type != selected_release_type:
                 movie.release_type = selected_release_type
                 changed = True
 
@@ -701,14 +723,16 @@ class SourceMixin:
 
             params = {
                 "region": "FR",
-                # TMDB uses the order here when choosing a regional release date.
-                "with_release_type": "5|4|6",
+                "with_release_type": "5",
+                "primary_release_date.gte": f"{self.config.min_movie_year}-01-01",
                 "release_date.gte": window_from.isoformat(),
                 "release_date.lte": window_to.isoformat(),
                 "sort_by": sort_by,
                 "include_adult": "false",
                 "page": "1",
             }
+            if window_name == "upcoming":
+                params["with_origin_country"] = "FR"
             page = 1
             total_pages = 1
             pages_fetched = 0
@@ -762,15 +786,13 @@ class SourceMixin:
 
                     physical_date, digital_date, tv_date, cinema_date = self.parse_tmdb_release_dates(
                         release_payload,
-                        date_from_iso,
-                        date_to_iso,
                     )
                     selected_release_type, selected_release_date = self.tmdb_primary_release(
                         physical_date,
                         digital_date,
                         tv_date,
                     )
-                    if not selected_release_date:
+                    if not selected_release_date or not (date_from_iso <= selected_release_date <= date_to_iso):
                         continue
 
                     details_payload = self.fetch_tmdb_json(
@@ -779,7 +801,9 @@ class SourceMixin:
                         include_default_language=True,
                         allow_when_omdb=True,
                     )
-                    details = details_payload if isinstance(details_payload, dict) else {}
+                    if not isinstance(details_payload, dict):
+                        continue
+                    details = details_payload
                     external_ids = details.get("external_ids")
                     maybe_imdb_id = normalize_text(
                         str(details.get("imdb_id") or (
@@ -790,11 +814,14 @@ class SourceMixin:
                     )
                     imdb_id = maybe_imdb_id if re.fullmatch(r"tt\d+", maybe_imdb_id) else ""
 
-                    release_date = normalize_text(str(item.get("release_date") or ""))
+                    # Discover's regional date may be a recent reissue of an old movie.
+                    release_date = normalize_text(str(details.get("release_date") or ""))
                     year = None
                     year_match = re.match(r"(\d{4})", release_date)
                     if year_match:
                         year = int(year_match.group(1))
+                    if year is None or year < self.config.min_movie_year:
+                        continue
 
                     genres_payload = details.get("genres")
                     genres = [
@@ -917,6 +944,8 @@ class SourceMixin:
                         cinema_release_date=cinema_date,
                         metadata_source="tmdb",
                     )
+                    if selected_release_date > today.isoformat() and not self.is_french_production(movie):
+                        continue
                     discovered.append(movie)
                     window_movie_count += 1
 
@@ -934,7 +963,7 @@ class SourceMixin:
             )
 
         log(
-            f"[{self.elapsed()}] TMDB discovery (physical/digital/tv): {len(discovered)} movies "
+            f"[{self.elapsed()}] TMDB discovery (physical FR): {len(discovered)} movies "
             f"between {date_from_iso} and {date_to_iso}; "
             f"{' | '.join(window_summaries)}; "
             f"page_ceiling_per_window={self.TMDB_MAX_DISCOVER_PAGES}"
@@ -944,7 +973,8 @@ class SourceMixin:
     def merge_tmdb_movie_data(self, base_movie: Movie, tmdb_movie: Movie) -> bool:
         changed = False
 
-        if tmdb_movie.physical_release_date and base_movie.physical_release_date != tmdb_movie.physical_release_date:
+        guide_physical = self.is_internal(base_movie.source_url) and base_movie.release_type in {"dvd", "bluray", "dvd+bluray"}
+        if not guide_physical and tmdb_movie.physical_release_date and base_movie.physical_release_date != tmdb_movie.physical_release_date:
             base_movie.physical_release_date = tmdb_movie.physical_release_date
             base_movie.released = tmdb_movie.physical_release_date
             changed = True

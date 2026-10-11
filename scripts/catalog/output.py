@@ -15,6 +15,7 @@ from .utils import (
     atomic_write_text,
     log,
     normalize_provider_image_url,
+    parse_iso_date,
     read_json,
     subtract_months,
     write_json,
@@ -152,27 +153,32 @@ class OutputMixin:
         write_json(self.output_root / "catalog" / "movie" / f"{catalog_id}.json", payload)
 
     def build_catalogs(self, movies: list[Movie]) -> tuple[list[dict], dict[str, list[Movie]]]:
-        today = datetime.now(timezone.utc).date().isoformat()
-        last_12_months_cutoff = subtract_months(datetime.now(timezone.utc).date(), 12).isoformat()
-        next_12_months_cutoff = add_months(datetime.now(timezone.utc).date(), 12).isoformat()
+        current_day = datetime.now(timezone.utc).date()
+        today = current_day.isoformat()
+        last_12_months_cutoff = subtract_months(current_day, 12).isoformat()
+        next_12_months_cutoff = add_months(current_day, 12).isoformat()
 
-        physical_movies = [m for m in movies if m.physical_available]
+        physical_movies = [
+            m for m in movies
+            if m.physical_available
+            and m.release_type in {"dvd", "bluray", "dvd+bluray", "physical"}
+            and m.year is not None and m.year >= self.config.min_movie_year
+            and parse_iso_date(m.physical_release_date) is not None
+        ]
         physical_past = [
             m
             for m in physical_movies
-            if (m.physical_release_date or m.released)
-            and (m.physical_release_date or m.released) <= today
+            if m.physical_release_date <= today
         ]
         physical_future = [
             m
             for m in physical_movies
-            if (m.physical_release_date or m.released)
-            and (m.physical_release_date or m.released) > today
-            and (m.physical_release_date or m.released) <= next_12_months_cutoff
+            if today < m.physical_release_date <= next_12_months_cutoff
+            and self.is_french_production(m)
         ]
 
-        physical_past.sort(key=lambda m: (m.physical_release_date or m.released), reverse=True)
-        physical_future.sort(key=lambda m: (m.physical_release_date or m.released))
+        physical_past.sort(key=lambda m: m.physical_release_date, reverse=True)
+        physical_future.sort(key=lambda m: m.physical_release_date)
 
         catalog_defs = [
             {
