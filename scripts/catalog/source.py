@@ -973,6 +973,10 @@ class SourceMixin:
     def merge_tmdb_movie_data(self, base_movie: Movie, tmdb_movie: Movie) -> bool:
         changed = False
 
+        if tmdb_movie.production_countries and not self.has_production_countries(base_movie):
+            base_movie.production_countries = tmdb_movie.production_countries
+            changed = True
+
         guide_physical = self.is_internal(base_movie.source_url) and base_movie.release_type in {"dvd", "bluray", "dvd+bluray"}
         if not guide_physical and tmdb_movie.physical_release_date and base_movie.physical_release_date != tmdb_movie.physical_release_date:
             base_movie.physical_release_date = tmdb_movie.physical_release_date

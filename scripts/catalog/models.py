@@ -63,3 +63,4 @@ class ImdbMetadata:
     awards: str = ""
     metascore: str = ""
     provider: str = ""
+    production_countries: list[str] | None = None

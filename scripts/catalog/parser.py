@@ -234,10 +234,14 @@ class ParserMixin:
     def is_french_production(self, movie: Movie) -> bool:
         for country in movie.production_countries:
             normalized = strip_accents(country).lower().strip()
-            countries = re.split(r"\s*(?:[,/|;+&]|\bet\b)\s*", normalized)
-            if any(part in {"fr", "france", "francais", "francaise", "french"} for part in countries):
+            countries = re.split(r"\s*(?:[,/|;+&()\-–—]|\bet\b)\s*", normalized)
+            if any(part in {"fr", "france", "francais", "francaise", "french", "franco"} for part in countries):
                 return True
         return False
+
+    def has_production_countries(self, movie: Movie) -> bool:
+        unknown = {"", "n/a", "na", "unknown", "inconnu", "inconnue", "non renseigne"}
+        return any(strip_accents(country).lower().strip() not in unknown for country in movie.production_countries)
 
     def extract_trailer_url(self, raw_html: str) -> str:
         text = raw_html.replace("\\/", "/")

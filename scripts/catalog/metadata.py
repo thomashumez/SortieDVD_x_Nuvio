@@ -12,12 +12,15 @@ from bs4 import BeautifulSoup
 from .config import IMDB_SUGGESTION_API, OMDB_API_URL, TMDB_API_URL
 from .models import ImdbMetadata, Movie
 from .utils import (
+    add_months,
+    log,
     normalize_provider_image_url,
     normalize_text,
     parse_timestamp,
     parse_int,
     split_list,
     strip_accents,
+    subtract_months,
 )
 
 class MetadataMixin:
@@ -89,6 +92,7 @@ class MetadataMixin:
             trailer_url=primary.trailer_url or secondary.trailer_url,
             writers=primary.writers or secondary.writers,
             production_companies=primary.production_companies or secondary.production_companies,
+            production_countries=primary.production_countries or secondary.production_countries,
             critic_ratings=primary.critic_ratings or secondary.critic_ratings,
             content_rating=primary.content_rating or secondary.content_rating,
             box_office=primary.box_office or secondary.box_office,
@@ -325,6 +329,13 @@ class MetadataMixin:
                 if name:
                     production_companies.append(name)
 
+        countries_raw = details.get("production_countries")
+        countries = [
+            normalize_text(str(item.get("name") or item.get("iso_3166_1") or ""))
+            for item in countries_raw
+            if isinstance(item, dict) and (item.get("name") or item.get("iso_3166_1"))
+        ] if isinstance(countries_raw, list) else []
+
         trailer_url = normalize_text(str(details.get("_resolved_trailer_url") or ""))
         if not trailer_url:
             videos = details.get("videos")
@@ -370,6 +381,7 @@ class MetadataMixin:
             trailer_url=trailer_url,
             writers=None,
             production_companies=list(dict.fromkeys(production_companies)) or None,
+            production_countries=list(dict.fromkeys(countries)) or None,
             critic_ratings=ratings_map or None,
             content_rating="",
             box_office="",
@@ -391,6 +403,7 @@ class MetadataMixin:
         actors = split_list(str(payload.get("Actors") or "").replace("N/A", ""))
         writers = split_list(str(payload.get("Writer") or "").replace("N/A", ""))
         production_companies = split_list(str(payload.get("Production") or "").replace("N/A", ""))
+        production_countries = split_list(str(payload.get("Country") or "").replace("N/A", ""))
 
         genres = split_list(str(payload.get("Genre") or "").replace("N/A", ""))
 
@@ -452,6 +465,7 @@ class MetadataMixin:
             trailer_url="",
             writers=writers or None,
             production_companies=production_companies or None,
+            production_countries=production_countries or None,
             critic_ratings=ratings_map or None,
             content_rating=content_rating,
             box_office=box_office,
@@ -990,6 +1004,10 @@ class MetadataMixin:
             return True
         changed = False
 
+        if imdb.production_countries and not self.has_production_countries(movie):
+            movie.production_countries = imdb.production_countries
+            changed = True
+
         if imdb.provider and movie.metadata_source != imdb.provider:
             movie.metadata_source = imdb.provider
             changed = True
@@ -1051,6 +1069,54 @@ class MetadataMixin:
             changed = True
 
         return changed
+
+    def refresh_production_countries(self, movies: list[Movie]) -> tuple[int, int]:
+        """Resolve missing countries before catalog classification, within existing caps."""
+        if self.metadata_backfill_mode == "off":
+            return 0, 0
+        today = datetime.now(timezone.utc).date()
+        first_day = subtract_months(today, 12).isoformat()
+        last_day = add_months(today, 12).isoformat()
+        checked = updated = 0
+        for movie in movies:
+            if checked >= self.config.max_country_backfill_per_run:
+                break
+            if self.config.max_metadata_api_lookups_per_run > 0 and self.metadata_api_requests >= self.config.max_metadata_api_lookups_per_run:
+                break
+            if self.has_production_countries(movie) or movie.year is None or movie.year < self.config.min_movie_year:
+                continue
+            if not movie.physical_available or movie.release_type not in {"dvd", "bluray", "dvd+bluray", "physical"}:
+                continue
+            if not (first_day <= movie.physical_release_date <= last_day):
+                continue
+            checked += 1
+            if not movie.imdb_id:
+                movie.imdb_id = self.lookup_imdb_id_by_title(movie.title, movie.year)
+                self.ensure_canonical_id(movie)
+            if not movie.imdb_id:
+                continue
+            meta = self.fetch_omdb_metadata_by_imdb_id(movie.imdb_id) if self.should_use_omdb() else ImdbMetadata()
+            if not meta.production_countries and self.should_use_tmdb(allow_when_omdb=True):
+                tmdb_id = self.resolve_tmdb_id_for_movie(movie)
+                if tmdb_id is not None:
+                    details = self.fetch_tmdb_json(f"/movie/{tmdb_id}", allow_when_omdb=True)
+                    if isinstance(details, dict):
+                        if details.get("imdb_id") and details["imdb_id"] != movie.imdb_id:
+                            continue
+                        meta = self.tmdb_payload_to_metadata(details)
+            if not meta.production_countries or meta.year is None or abs(meta.year - movie.year) > 1 or meta.year < self.config.min_movie_year:
+                continue
+            movie.production_countries = meta.production_countries
+            updated += 1
+            cached = self.imdb_cache.get(movie.imdb_id)
+            if isinstance(cached, dict):
+                cached["production_countries"] = meta.production_countries
+            else:
+                self.imdb_cache[movie.imdb_id] = asdict(meta)
+            if movie.guide_rapide_id < self.TMDB_SYNTHETIC_ID_OFFSET:
+                self.write_cached_movie(movie)
+        log(f"[{self.elapsed()}] Metadata country backfill: checked={checked}, updated={updated}")
+        return checked, updated
 
     def should_refresh_poster_from_imdb(self, movie: Movie) -> bool:
         if not movie.imdb_id:

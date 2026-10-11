@@ -201,7 +201,10 @@ class OutputMixin:
         dvd_recent.sort(key=lambda m: m.physical_release_date, reverse=True)
 
         dvd_recent_fr = [m for m in dvd_recent if self.is_french_production(m)]
-        dvd_recent_international = [m for m in dvd_recent if not self.is_french_production(m)]
+        dvd_recent_international = [
+            m for m in dvd_recent
+            if self.has_production_countries(m) and not self.is_french_production(m)
+        ]
 
         catalogs: dict[str, list[Movie]] = {
             "dvd-12-mois-production-francaise": dvd_recent_fr,

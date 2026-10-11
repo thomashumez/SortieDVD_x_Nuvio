@@ -41,6 +41,8 @@ Main catalogs:
 
 Only movies made in 2024 or later are eligible (`GR_MIN_MOVIE_YEAR`, default `2024`). Unknown production years are excluded. Already-released catalogs retain only physical releases from the last 12 months; VOD/TV dates do not qualify. Historical and excluded movie metadata files are removed from the generated site during the next atomic rebuild, while the crawler cache is retained.
 
+French/International classification uses production countries, including French co-productions, rather than language or the country of DVD distribution. Missing countries are recovered from cached metadata, TMDB discovery merges, and targeted OMDb/TMDB lookups before classification. These lookups obey `GR_MAX_COUNTRY_BACKFILL_PER_RUN` and the shared metadata request budget, and are disabled by `GR_METADATA_BACKFILL_MODE=off`. Films whose countries remain unknown are omitted from both country catalogs instead of being classified as International by default.
+
 IMDb IDs are taken from movie-page links when available. Title-based lookup through OMDb, TMDB external IDs, or the optional IMDb suggestion fallback requires an exact normalized title and a known year within one year of the source year. Ambiguous TMDB/IMDb results are rejected. Legacy title-search cache entries are ignored, and metadata from an incompatible year cannot replace the source movie with an old homonym.
 
 ## Local run

@@ -20,6 +20,85 @@ from scripts.catalog.utils import add_months, normalize_provider_image_url, subt
 
 
 class BuildCatalogTests(unittest.TestCase):
+    def test_country_backfill_recovers_a_french_film_within_request_and_movie_caps(self) -> None:
+        config = replace(build_catalog.BuildConfig.from_env(), metadata_provider="tmdb", tmdb_api_key="dummy", metadata_api_delay_seconds=0, max_metadata_api_lookups_per_run=2, max_country_backfill_per_run=1)
+        builder = build_catalog.GuideRapideBuilder(config=config)
+        try:
+            day = (datetime.now(timezone.utc).date() - timedelta(days=5)).isoformat()
+            movie = replace(self.make_movie(), physical_release_date=day, production_countries=[])
+            other = replace(movie, id="tt0000002", imdb_id="tt0000002", guide_rapide_id=2)
+            payloads = [{"movie_results": [{"id": 123}]}, {"imdb_id": movie.imdb_id, "title": movie.title, "release_date": "2026-01-01", "production_countries": [{"iso_3166_1": "FR", "name": "France"}, {"name": "Belgium"}]}]
+            responses = []
+            for payload in payloads:
+                response = requests.Response()
+                response.status_code = 200
+                response._content = json.dumps(payload).encode("utf-8")
+                responses.append(response)
+            with patch.object(builder.session, "get", side_effect=responses) as get:
+                self.assertEqual(builder.refresh_production_countries([movie, other]), (1, 1))
+            self.assertEqual(get.call_count, 2)
+            self.assertEqual(builder.metadata_api_requests, 2)
+            self.assertEqual(movie.production_countries, ["France", "Belgium"])
+            self.assertEqual(other.production_countries, [])
+            self.assertEqual(builder.read_cached_movie(1).production_countries, ["France", "Belgium"])
+            _, catalogs = builder.build_catalogs([movie, other])
+            self.assertEqual(catalogs["dvd-12-mois-production-francaise"], [movie])
+            self.assertEqual(catalogs["dvd-12-mois-international"], [])
+        finally:
+            builder.close()
+
+    def test_country_backfill_does_not_use_countries_from_an_old_homonym(self) -> None:
+        config = replace(build_catalog.BuildConfig.from_env(), metadata_provider="omdb", omdb_api_key="dummy")
+        builder = build_catalog.GuideRapideBuilder(config=config)
+        try:
+            movie = replace(self.make_movie(), physical_release_date=datetime.now(timezone.utc).date().isoformat(), production_countries=[])
+            with patch.object(builder, "fetch_omdb_metadata_by_imdb_id", return_value=ImdbMetadata(year=1984, production_countries=["France"])):
+                self.assertEqual(builder.refresh_production_countries([movie]), (1, 0))
+            self.assertEqual(movie.production_countries, [])
+        finally:
+            builder.close()
+
+    def test_unknown_countries_are_not_classified_as_international(self) -> None:
+        builder = build_catalog.GuideRapideBuilder()
+        try:
+            day = (datetime.now(timezone.utc).date() - timedelta(days=5)).isoformat()
+            movies = [replace(self.make_movie(), physical_release_date=day, production_countries=countries) for countries in ([], ["N/A"], ["Unknown"])]
+            _, catalogs = builder.build_catalogs(movies)
+            self.assertEqual(catalogs["dvd-12-mois-international"], [])
+        finally:
+            builder.close()
+
+    def test_omdb_country_rehydrates_a_countryless_movie(self) -> None:
+        builder = build_catalog.GuideRapideBuilder()
+        try:
+            meta = builder.omdb_payload_to_metadata({"Country": "France, Belgium", "Title": "Source title", "Year": "2026"})
+            movie = replace(self.make_movie(), production_countries=[])
+            builder.imdb_cache[movie.imdb_id] = asdict(meta)
+            builder.apply_imdb_metadata(movie, allow_network=False)
+            self.assertEqual(movie.production_countries, ["France", "Belgium"])
+            self.assertTrue(builder.is_french_production(movie))
+        finally:
+            builder.close()
+
+    def test_tmdb_merge_transfers_production_countries_to_guide_movie(self) -> None:
+        builder = build_catalog.GuideRapideBuilder()
+        try:
+            movie = replace(self.make_movie(), production_countries=[])
+            tmdb = replace(self.make_movie(), production_countries=["France", "Belgium"])
+            self.assertTrue(builder.merge_tmdb_movie_data(movie, tmdb))
+            self.assertEqual(movie.production_countries, ["France", "Belgium"])
+        finally:
+            builder.close()
+
+    def test_french_coproduction_nationality_labels_are_recognized(self) -> None:
+        builder = build_catalog.GuideRapideBuilder()
+        try:
+            for countries in (["français-belge"], ["franco-américain"], ["France (FR)"]):
+                with self.subTest(countries=countries):
+                    self.assertTrue(builder.is_french_production(replace(self.make_movie(), production_countries=countries)))
+        finally:
+            builder.close()
+
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

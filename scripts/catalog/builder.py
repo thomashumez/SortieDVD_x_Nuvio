@@ -144,10 +144,13 @@ class GuideRapideBuilder(HttpMixin, MetadataMixin, SourceMixin, ParserMixin, Out
                 deduped_by_id[movie.id] = movie
         physical_movies = list(deduped_by_id.values())
 
+        self.refresh_production_countries(physical_movies)
+        catalog_defs, catalogs = self.build_catalogs(physical_movies)
+        refreshed_posters, metadata_api_lookups = self.refresh_catalog_posters(catalogs)
+        # Enrichment may recover countries or canonical IDs; classify the final values.
         catalog_defs, catalogs = self.build_catalogs(physical_movies)
         published_ids = {movie.id for entries in catalogs.values() for movie in entries}
         physical_movies = [movie for movie in physical_movies if movie.id in published_ids]
-        refreshed_posters, metadata_api_lookups = self.refresh_catalog_posters(catalogs)
 
         # Persist refreshed IMDb metadata cache before output validation.
         # This prevents repeated misses across runs when strict validation fails.
