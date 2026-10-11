@@ -7,12 +7,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+import requests
 from bs4 import BeautifulSoup
 
 from scripts import build_catalog
 from scripts.catalog import output as catalog_output
 from scripts.catalog.models import ImdbMetadata, Movie
-from scripts.catalog.utils import normalize_provider_image_url
+from scripts.catalog.utils import add_months, normalize_provider_image_url, subtract_months
 
 
 class BuildCatalogTests(unittest.TestCase):
@@ -101,6 +102,42 @@ class BuildCatalogTests(unittest.TestCase):
                 builder.request_profile("https://notguide-rapide.com/film-1.html")[0],
                 "default",
             )
+        finally:
+            builder.close()
+
+    def test_guide_rapide_challenge_opens_circuit_without_repeating_request(self) -> None:
+        builder = build_catalog.GuideRapideBuilder()
+        try:
+            response = requests.Response()
+            response.status_code = 503
+            response.url = "https://www.guide-rapide.com/accueil.html"
+            response._content = (
+                b'<form action="/__likuid_shield/verify"></form>'
+                b"One moment, we're checking that you're not a robot"
+            )
+
+            with patch.object(builder.session, "get", return_value=response) as get:
+                self.assertIsNone(builder.fetch_url(response.url))
+                self.assertIsNone(builder.fetch_url(response.url))
+
+            get.assert_called_once()
+            self.assertTrue(builder.guide_rapide_circuit_open)
+            self.assertEqual(builder.guide_rapide_consecutive_failures, 1)
+        finally:
+            builder.close()
+
+    def test_guide_rapide_host_disables_retries_without_changing_metadata_retries(self) -> None:
+        builder = build_catalog.GuideRapideBuilder()
+        try:
+            guide_adapter = builder.session.get_adapter(
+                "https://www.guide-rapide.com/accueil.html"
+            )
+            metadata_adapter = builder.session.get_adapter(
+                "https://api.themoviedb.org/3/movie/1"
+            )
+
+            self.assertEqual(guide_adapter.max_retries.total, 0)
+            self.assertEqual(metadata_adapter.max_retries.total, 3)
         finally:
             builder.close()
 
@@ -482,6 +519,138 @@ class BuildCatalogTests(unittest.TestCase):
         finally:
             builder.close()
 
+    def test_tmdb_discovery_scans_recent_and_upcoming_french_releases(self) -> None:
+        config = replace(
+            build_catalog.BuildConfig.from_env(),
+            tmdb_api_key="dummy-tmdb",
+            tmdb_discovery_past_months=24,
+            tmdb_discovery_future_months=24,
+        )
+        builder = build_catalog.GuideRapideBuilder(config=config)
+        try:
+            today = datetime.now(timezone.utc).date()
+            recent_date = (today - timedelta(days=10)).isoformat()
+            upcoming_date = (today + timedelta(days=30)).isoformat()
+            queries: list[dict[str, str]] = []
+
+            def fake_fetch_tmdb_json(path: str, params: dict | None = None, **kwargs: object) -> dict:
+                if path == "/discover/movie":
+                    query = dict(params or {})
+                    queries.append(query)
+                    title = "Recent Film" if query["sort_by"] == "release_date.desc" else "Upcoming Film"
+                    tmdb_id = 101 if title == "Recent Film" else 202
+                    return {
+                        "total_pages": 1,
+                        "results": [{"id": tmdb_id, "title": title, "release_date": recent_date}],
+                    }
+                if path.endswith("/release_dates"):
+                    tmdb_id = int(path.split("/")[2])
+                    release_day = recent_date if tmdb_id == 101 else upcoming_date
+                    return {
+                        "results": [
+                            {
+                                "iso_3166_1": "FR",
+                                "release_dates": [
+                                    {"type": 5, "release_date": f"{release_day}T00:00:00.000Z"}
+                                ],
+                            }
+                        ]
+                    }
+                if path.startswith("/movie/"):
+                    tmdb_id = int(path.split("/")[2])
+                    title = "Recent Film" if tmdb_id == 101 else "Upcoming Film"
+                    return {
+                        "title": title,
+                        "imdb_id": f"tt{tmdb_id:07d}",
+                        "production_countries": [{"name": "United States"}],
+                        "genres": [{"name": "Drama"}],
+                        "credits": {"cast": [{"name": "Actor One"}], "crew": []},
+                        "runtime": 110,
+                        "vote_average": 7.5,
+                        "vote_count": 123,
+                    }
+                return {}
+
+            with patch.object(builder, "fetch_tmdb_json", side_effect=fake_fetch_tmdb_json):
+                with patch.object(builder, "apply_imdb_metadata", return_value=False):
+                    movies = builder.discover_tmdb_physical_movies()
+
+            self.assertEqual([movie.title for movie in movies], ["Recent Film", "Upcoming Film"])
+            self.assertEqual([query["sort_by"] for query in queries], [
+                "release_date.desc",
+                "release_date.asc",
+            ])
+            self.assertTrue(all(query["region"] == "FR" for query in queries))
+            self.assertTrue(all(query["with_release_type"] == "5|4|6" for query in queries))
+            self.assertEqual(
+                (queries[0]["release_date.gte"], queries[0]["release_date.lte"]),
+                (subtract_months(today, 24).isoformat(), (today - timedelta(days=1)).isoformat()),
+            )
+            self.assertEqual(
+                (queries[1]["release_date.gte"], queries[1]["release_date.lte"]),
+                (today.isoformat(), add_months(today, 24).isoformat()),
+            )
+            self.assertTrue(all("with_origin_country" not in query for query in queries))
+            self.assertEqual(movies[0].production_countries, ["United States"])
+            self.assertEqual(movies[0].actors, ["Actor One"])
+            self.assertEqual(movies[0].physical_release_date, recent_date)
+            self.assertEqual(movies[1].physical_release_date, upcoming_date)
+        finally:
+            builder.close()
+
+    def test_tmdb_discovery_reads_all_pages_returned_by_api(self) -> None:
+        config = replace(
+            build_catalog.BuildConfig.from_env(),
+            tmdb_api_key="dummy-tmdb",
+            tmdb_discovery_past_months=24,
+            tmdb_discovery_future_months=24,
+        )
+        builder = build_catalog.GuideRapideBuilder(config=config)
+        try:
+            requested_pages: list[tuple[str, int]] = []
+
+            def fake_fetch_tmdb_json(path: str, params: dict | None = None, **kwargs: object) -> dict:
+                self.assertEqual(path, "/discover/movie")
+                query = dict(params or {})
+                requested_pages.append((query["sort_by"], int(query["page"])))
+                return {"total_pages": 27, "results": []}
+
+            with patch.object(builder, "fetch_tmdb_json", side_effect=fake_fetch_tmdb_json):
+                movies = builder.discover_tmdb_physical_movies()
+
+            self.assertEqual(movies, [])
+            self.assertEqual(len(requested_pages), 54)
+            self.assertEqual([page for _, page in requested_pages[:27]], list(range(1, 28)))
+            self.assertEqual([page for _, page in requested_pages[27:]], list(range(1, 28)))
+        finally:
+            builder.close()
+
+    def test_tmdb_release_dates_only_use_french_entries(self) -> None:
+        builder = build_catalog.GuideRapideBuilder()
+        try:
+            dates = builder.parse_tmdb_release_dates(
+                {
+                    "results": [
+                        {
+                            "iso_3166_1": "US",
+                            "release_dates": [
+                                {"type": 5, "release_date": "2026-01-01T00:00:00.000Z"}
+                            ],
+                        },
+                        {
+                            "iso_3166_1": "FR",
+                            "release_dates": [
+                                {"type": 5, "release_date": "2026-04-01T00:00:00.000Z"}
+                            ],
+                        },
+                    ]
+                }
+            )
+
+            self.assertEqual(dates, ("2026-04-01", "", "", ""))
+        finally:
+            builder.close()
+
     def test_publish_replaces_previous_site_as_a_directory(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -565,8 +734,8 @@ class BuildCatalogTests(unittest.TestCase):
 
             self.assertEqual(checked, 1)
             self.assertEqual(updated, 1)
-            self.assertEqual(movie.physical_release_date, "2026-08-10")
-            self.assertEqual(movie.released, "2026-08-10")
+            self.assertEqual(movie.physical_release_date, "2026-08-20")
+            self.assertEqual(movie.released, "2026-08-20")
             self.assertEqual(movie.release_type, "digital")
             self.assertEqual(movie.cinema_release_date, "2026-05-11")
             self.assertIn("TMDB releases", movie.release_text)

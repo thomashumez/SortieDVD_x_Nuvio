@@ -40,6 +40,21 @@ class GuideRapideBuilder(HttpMixin, MetadataMixin, SourceMixin, ParserMixin, Out
         self.session.mount("http://", adapter)
         self.session.mount("https://", adapter)
 
+        # Guide-Rapide requests use a circuit breaker below. Do not let the
+        # adapter spend several timeout periods retrying each URL first.
+        guide_rapide_adapter = HTTPAdapter(
+            max_retries=Retry(
+                total=0,
+                connect=0,
+                read=0,
+                status=0,
+                allowed_methods=frozenset(["GET"]),
+            )
+        )
+        for scheme in ("http://", "https://"):
+            for host in ("guide-rapide.com", "www.guide-rapide.com"):
+                self.session.mount(f"{scheme}{host}/", guide_rapide_adapter)
+
         self.last_request_ts_by_bucket = {
             "guide_rapide": 0.0,
             "metadata_api": 0.0,
@@ -51,6 +66,8 @@ class GuideRapideBuilder(HttpMixin, MetadataMixin, SourceMixin, ParserMixin, Out
         self.metadata_deferred_unresolved = 0
         self.request_failures = 0
         self.last_http_status: Optional[int] = None
+        self.guide_rapide_consecutive_failures = 0
+        self.guide_rapide_circuit_open = False
 
         self.state = read_json(STATE_FILE, default={"movies": {}, "last_run": ""})
         if not isinstance(self.state, dict):

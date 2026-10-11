@@ -201,14 +201,19 @@ Optional (recommended for quota fallback):
 
 ### Configure TMDB key securely (recommended)
 
-Use a second GitHub Actions secret:
+Configure one of these GitHub Actions secrets:
 
-1. Repository Settings -> Secrets and variables -> Actions
-2. New repository secret
-3. Name: `TMDB_API_KEY`
-4. Value: your private TMDB API key
+1. `TMDB_API_KEY`: your TMDB API key, or
+2. `GR_TMDB_ACCESS_TOKEN`: your TMDB API read access token
 
-TMDB is not used by the production workflow, which runs in strict OMDb mode. Keep the TMDB secret only if you intentionally use a non-production local/provider configuration.
+The production workflow uses TMDB for discovery and metadata, so one of these secrets is required for scheduled builds.
+
+TMDB discovery coverage:
+
+- Searches French regional releases from all production countries, not only French-made films.
+- Scans French releases from the past 24 months and upcoming releases through the next 24 months, in separate searches.
+- Reads every page returned by TMDB, without a per-run movie cap; TMDB accepts up to 500 pages per query.
+- Searches physical releases first and retains digital and TV release dates as fallbacks.
 
 Final manifest URL format:
 

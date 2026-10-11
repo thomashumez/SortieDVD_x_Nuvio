@@ -16,6 +16,8 @@ from .config import (
 from .utils import log
 
 class HttpMixin:
+    GUIDE_RAPIDE_FAILURE_LIMIT = 3
+
     def request_profile(self, url: str) -> tuple[str, float, int]:
         host = (urlparse(url).hostname or "").lower()
         if host == GUIDE_RAPIDE_HOST_SUFFIX or host.endswith(f".{GUIDE_RAPIDE_HOST_SUFFIX}"):
@@ -41,6 +43,8 @@ class HttpMixin:
 
     def fetch_url(self, url: str) -> Optional[str]:
         bucket, delay_seconds, timeout_seconds = self.request_profile(url)
+        if bucket == "guide_rapide" and self.guide_rapide_circuit_open:
+            return None
         if not self.reserve_request_budget(bucket):
             return None
         self.throttle(bucket, delay_seconds)
@@ -49,9 +53,42 @@ class HttpMixin:
             response = self.session.get(url, timeout=timeout_seconds)
             response.raise_for_status()
             response.encoding = response.encoding or "utf-8"
+            if bucket == "guide_rapide":
+                self.guide_rapide_consecutive_failures = 0
             return response.text
         except requests.RequestException as exc:
             self.log_request_failure(url, exc)
+            if bucket == "guide_rapide":
+                response = getattr(exc, "response", None)
+                status = getattr(response, "status_code", None)
+                anti_bot_challenge = self.is_guide_rapide_challenge(exc)
+                immediate_block_status = status in {401, 403, 429}
+                retryable_server_status = status in {500, 502, 503, 504}
+                transport_failure = self.is_transport_failure(exc)
+
+                if anti_bot_challenge:
+                    self.guide_rapide_consecutive_failures = 1
+                    self.guide_rapide_circuit_open = True
+                    log(
+                        f"[{self.elapsed()}] Guide-Rapide anti-bot challenge detected "
+                        "(HTTP 503); stopping requests for this run"
+                    )
+                elif retryable_server_status or transport_failure:
+                    self.guide_rapide_consecutive_failures += 1
+                else:
+                    self.guide_rapide_consecutive_failures = 0
+
+                if not anti_bot_challenge and (
+                    immediate_block_status
+                    or self.guide_rapide_consecutive_failures >= self.GUIDE_RAPIDE_FAILURE_LIMIT
+                ):
+                    self.guide_rapide_circuit_open = True
+                    failure_count = max(self.guide_rapide_consecutive_failures, 1)
+                    log(
+                        f"[{self.elapsed()}] Guide-Rapide circuit opened after "
+                        f"{failure_count} consecutive request failures; "
+                        "skipping further Guide-Rapide requests this run"
+                    )
             return None
 
     def fetch_json(
@@ -94,9 +131,84 @@ class HttpMixin:
         response = getattr(error, "response", None)
         status = getattr(response, "status_code", None)
         status_suffix = f", status={status}" if status is not None else ""
+        cause_suffix = self.request_failure_cause(error)
+        is_guide_rapide_host = (
+            host == GUIDE_RAPIDE_HOST_SUFFIX
+            or host.endswith(f".{GUIDE_RAPIDE_HOST_SUFFIX}")
+        )
+        classification_suffix = (
+            ", classification=anti_bot_challenge"
+            if is_guide_rapide_host and self.is_guide_rapide_challenge(error)
+            else ""
+        )
         log(
             f"[{self.elapsed()}] Request failed: host={host}, "
-            f"error={type(error).__name__}{status_suffix}"
+            f"error={type(error).__name__}{cause_suffix}{status_suffix}{classification_suffix}"
+        )
+
+    @staticmethod
+    def is_guide_rapide_challenge(error: Exception) -> bool:
+        response = getattr(error, "response", None)
+        if getattr(response, "status_code", None) != 503:
+            return False
+
+        body = getattr(response, "content", b"")
+        if isinstance(body, bytes):
+            body = body[:8192].decode("utf-8", errors="ignore")
+        else:
+            body = str(body)[:8192]
+        lowered = body.lower()
+        return (
+            "__likuid_shield/verify" in lowered
+            or "checking that you're not a robot" in lowered
+            or "nous vérifions que vous n'êtes pas un robot" in lowered
+        )
+
+    @staticmethod
+    def request_failure_chain(error: Exception) -> list[BaseException]:
+        current: object = error
+        chain: list[BaseException] = []
+        seen: set[int] = set()
+
+        for _ in range(5):
+            if not isinstance(current, BaseException) or id(current) in seen:
+                break
+            seen.add(id(current))
+            chain.append(current)
+
+            nested = getattr(current, "reason", None) or getattr(current, "__cause__", None)
+            if nested is None:
+                nested = next(
+                    (item for item in getattr(current, "args", ()) if isinstance(item, BaseException)),
+                    None,
+                )
+            if not isinstance(nested, BaseException):
+                break
+            current = nested
+
+        return chain
+
+    @classmethod
+    def request_failure_cause(cls, error: Exception) -> str:
+        """Expose nested transport failure types without logging URLs or messages."""
+        cause_types = [type(item).__name__ for item in cls.request_failure_chain(error)[1:]]
+        if not cause_types:
+            return ""
+        return f", cause={'->'.join(cause_types)}"
+
+    @classmethod
+    def is_transport_failure(cls, error: Exception) -> bool:
+        transport_error_types = {
+            "ConnectTimeoutError",
+            "NewConnectionError",
+            "NameResolutionError",
+            "ReadTimeoutError",
+            "ProtocolError",
+        }
+        return any(
+            isinstance(item, (requests.Timeout, requests.ConnectionError))
+            or type(item).__name__ in transport_error_types
+            for item in cls.request_failure_chain(error)
         )
 
     def reserve_request_budget(self, bucket: str) -> bool:

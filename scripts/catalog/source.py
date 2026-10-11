@@ -4,7 +4,7 @@ import hashlib
 import re
 from collections import deque
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urljoin, urlparse
@@ -41,6 +41,7 @@ from .utils import (
 class SourceMixin:
 
     TMDB_SYNTHETIC_ID_OFFSET = 900_000_000
+    TMDB_MAX_DISCOVER_PAGES = 500
 
     def cache_key(self, url: str) -> str:
         return hashlib.sha1(url.encode("utf-8")).hexdigest()
@@ -194,6 +195,13 @@ class SourceMixin:
 
         processed = 0
         while queue and processed < max_archive_pages:
+            if self.guide_rapide_circuit_open:
+                log(
+                    f"[{self.elapsed()}] Discovery stopped after repeated "
+                    "Guide-Rapide request failures"
+                )
+                break
+
             url = queue.popleft()
             if url in visited:
                 continue
@@ -481,7 +489,7 @@ class SourceMixin:
         tv_dates: list[str] = []
         cinema_dates: list[str] = []
         for country_entry in movie_results:
-            if not isinstance(country_entry, dict):
+            if not isinstance(country_entry, dict) or country_entry.get("iso_3166_1") != "FR":
                 continue
             for release in country_entry.get("release_dates", []):
                 if not isinstance(release, dict):
@@ -678,158 +686,251 @@ class SourceMixin:
         date_to = add_months(today, self.config.tmdb_discovery_future_months)
         date_from_iso = date_from.isoformat()
         date_to_iso = date_to.isoformat()
-
-        params = {
-            "region": "FR",
-            "with_release_type": "4|5|6",
-            "with_origin_country": "FR",
-            "release_date.gte": date_from_iso,
-            "release_date.lte": date_to_iso,
-            "sort_by": "release_date.asc",
-            "include_adult": "false",
-            "page": "1",
-        }
-
         discovered: list[Movie] = []
-        page = 1
-        total_pages = 1
+        seen_tmdb_ids: set[int] = set()
+        recent_end = today - timedelta(days=1)
+        search_windows = [
+            ("recent", date_from, recent_end, "release_date.desc"),
+            ("upcoming", today, date_to, "release_date.asc"),
+        ]
+        window_summaries: list[str] = []
 
-        while page <= total_pages and page <= self.config.tmdb_discovery_max_pages:
-            params["page"] = str(page)
-            payload = self.fetch_tmdb_json(
-                "/discover/movie",
-                params=params,
-                include_default_language=True,
-                allow_when_omdb=True,
-            )
-            if not isinstance(payload, dict):
-                break
+        for window_name, window_from, window_to, sort_by in search_windows:
+            if window_from > window_to:
+                continue
 
-            total_pages_raw = payload.get("total_pages")
-            if isinstance(total_pages_raw, int) and total_pages_raw > 0:
-                total_pages = total_pages_raw
+            params = {
+                "region": "FR",
+                # TMDB uses the order here when choosing a regional release date.
+                "with_release_type": "5|4|6",
+                "release_date.gte": window_from.isoformat(),
+                "release_date.lte": window_to.isoformat(),
+                "sort_by": sort_by,
+                "include_adult": "false",
+                "page": "1",
+            }
+            page = 1
+            total_pages = 1
+            pages_fetched = 0
+            candidates_checked = 0
+            window_movie_count = 0
 
-            results = payload.get("results")
-            if not isinstance(results, list):
-                break
-
-            for item in results:
-                if len(discovered) >= self.config.tmdb_discovery_max_movies_per_run:
+            while (
+                page <= total_pages
+                and page <= self.TMDB_MAX_DISCOVER_PAGES
+            ):
+                params["page"] = str(page)
+                payload = self.fetch_tmdb_json(
+                    "/discover/movie",
+                    params=params,
+                    include_default_language=True,
+                    allow_when_omdb=True,
+                )
+                if not isinstance(payload, dict):
                     break
-                if not isinstance(item, dict):
-                    continue
+                pages_fetched += 1
 
-                tmdb_id = item.get("id")
-                if not isinstance(tmdb_id, int):
-                    continue
+                total_pages_raw = payload.get("total_pages")
+                if isinstance(total_pages_raw, int) and total_pages_raw > 0:
+                    total_pages = min(total_pages_raw, self.TMDB_MAX_DISCOVER_PAGES)
 
-                release_payload = self.fetch_tmdb_json(
-                    f"/movie/{tmdb_id}/release_dates",
-                    include_default_language=False,
-                    allow_when_omdb=True,
-                )
-                if not isinstance(release_payload, dict):
-                    continue
+                results = payload.get("results")
+                if not isinstance(results, list):
+                    break
 
-                physical_date, digital_date, tv_date, cinema_date = self.parse_tmdb_release_dates(
-                    release_payload,
-                    date_from_iso,
-                    date_to_iso,
-                )
+                for item in results:
+                    if not isinstance(item, dict):
+                        continue
 
-                selected_release_type, selected_release_date = self.tmdb_primary_release(
-                    physical_date,
-                    digital_date,
-                    tv_date,
-                )
+                    tmdb_id = item.get("id")
+                    if not isinstance(tmdb_id, int) or tmdb_id in seen_tmdb_ids:
+                        continue
 
-                if not selected_release_date:
-                    continue
+                    title = normalize_text(str(item.get("title") or item.get("name") or ""))
+                    if not title:
+                        continue
 
-                external_ids_payload = self.fetch_tmdb_json(
-                    f"/movie/{tmdb_id}/external_ids",
-                    include_default_language=False,
-                    allow_when_omdb=True,
-                )
+                    candidates_checked += 1
+                    release_payload = self.fetch_tmdb_json(
+                        f"/movie/{tmdb_id}/release_dates",
+                        include_default_language=False,
+                        allow_when_omdb=True,
+                    )
+                    if not isinstance(release_payload, dict):
+                        continue
+                    seen_tmdb_ids.add(tmdb_id)
 
-                imdb_id = ""
-                if isinstance(external_ids_payload, dict):
-                    maybe_imdb_id = normalize_text(str(external_ids_payload.get("imdb_id") or ""))
-                    if re.fullmatch(r"tt\d+", maybe_imdb_id):
-                        imdb_id = maybe_imdb_id
+                    physical_date, digital_date, tv_date, cinema_date = self.parse_tmdb_release_dates(
+                        release_payload,
+                        date_from_iso,
+                        date_to_iso,
+                    )
+                    selected_release_type, selected_release_date = self.tmdb_primary_release(
+                        physical_date,
+                        digital_date,
+                        tv_date,
+                    )
+                    if not selected_release_date:
+                        continue
 
-                title = normalize_text(str(item.get("title") or item.get("name") or ""))
-                if not title:
-                    continue
+                    details_payload = self.fetch_tmdb_json(
+                        f"/movie/{tmdb_id}",
+                        params={"append_to_response": "external_ids,credits"},
+                        include_default_language=True,
+                        allow_when_omdb=True,
+                    )
+                    details = details_payload if isinstance(details_payload, dict) else {}
+                    external_ids = details.get("external_ids")
+                    maybe_imdb_id = normalize_text(
+                        str(details.get("imdb_id") or (
+                            external_ids.get("imdb_id")
+                            if isinstance(external_ids, dict)
+                            else ""
+                        ) or "")
+                    )
+                    imdb_id = maybe_imdb_id if re.fullmatch(r"tt\d+", maybe_imdb_id) else ""
 
-                release_date = normalize_text(str(item.get("release_date") or ""))
-                year = None
-                year_match = re.match(r"(\d{4})", release_date)
-                if year_match:
-                    year = int(year_match.group(1))
+                    release_date = normalize_text(str(item.get("release_date") or ""))
+                    year = None
+                    year_match = re.match(r"(\d{4})", release_date)
+                    if year_match:
+                        year = int(year_match.group(1))
 
-                poster = self.tmdb_poster_url(str(item.get("poster_path") or ""))
-                synopsis = normalize_text(str(item.get("overview") or ""))
-                if not cinema_date and len(release_date) >= 10:
-                    cinema_date = release_date[:10]
+                    genres_payload = details.get("genres")
+                    genres = [
+                        normalize_text(str(entry.get("name") or ""))
+                        for entry in genres_payload
+                        if isinstance(entry, dict) and entry.get("name")
+                    ] if isinstance(genres_payload, list) else []
+                    companies_payload = details.get("production_companies")
+                    production_companies = [
+                        normalize_text(str(entry.get("name") or ""))
+                        for entry in companies_payload
+                        if isinstance(entry, dict) and entry.get("name")
+                    ] if isinstance(companies_payload, list) else []
+                    countries_payload = details.get("production_countries")
+                    production_countries = [
+                        normalize_text(str(entry.get("name") or ""))
+                        for entry in countries_payload
+                        if isinstance(entry, dict) and entry.get("name")
+                    ] if isinstance(countries_payload, list) else []
 
-                tmdb_release_text = self.tmdb_release_text(
-                    physical_date,
-                    digital_date,
-                    tv_date,
-                )
+                    credits = details.get("credits")
+                    cast = credits.get("cast") if isinstance(credits, dict) else []
+                    crew = credits.get("crew") if isinstance(credits, dict) else []
+                    actors = [
+                        normalize_text(str(entry.get("name") or ""))
+                        for entry in cast[:6]
+                        if isinstance(entry, dict) and entry.get("name")
+                    ] if isinstance(cast, list) else []
+                    director = [
+                        normalize_text(str(entry.get("name") or ""))
+                        for entry in crew
+                        if isinstance(entry, dict)
+                        and normalize_text(str(entry.get("job") or "")).lower() == "director"
+                        and entry.get("name")
+                    ][:3] if isinstance(crew, list) else []
+                    writers = [
+                        normalize_text(str(entry.get("name") or ""))
+                        for entry in crew
+                        if isinstance(entry, dict)
+                        and normalize_text(str(entry.get("job") or "")).lower()
+                        in {"writer", "screenplay", "story"}
+                        and entry.get("name")
+                    ][:5] if isinstance(crew, list) else []
 
-                movie = Movie(
-                    id=self.canonical_movie_id(
-                        self.tmdb_synthetic_movie_id(tmdb_id),
+                    runtime = ""
+                    runtime_minutes = details.get("runtime")
+                    if isinstance(runtime_minutes, int) and runtime_minutes > 0:
+                        runtime = (
+                            f"{runtime_minutes // 60}h{runtime_minutes % 60:02d}"
+                            if runtime_minutes >= 60
+                            else f"{runtime_minutes}min"
+                        )
+                    rating_value = details.get("vote_average", item.get("vote_average"))
+                    try:
+                        rating = f"{float(rating_value):.1f}" if rating_value is not None else ""
+                    except (TypeError, ValueError):
+                        rating = ""
+                    voters_value = details.get("vote_count", item.get("vote_count"))
+                    voters = voters_value if isinstance(voters_value, int) else None
+
+                    poster = self.tmdb_poster_url(
+                        str(details.get("poster_path") or item.get("poster_path") or "")
+                    )
+                    synopsis = normalize_text(
+                        str(details.get("overview") or item.get("overview") or "")
+                    )
+                    if not cinema_date and len(release_date) >= 10:
+                        cinema_date = release_date[:10]
+
+                    tmdb_release_text = self.tmdb_release_text(
+                        physical_date,
+                        digital_date,
+                        tv_date,
+                    )
+                    movie = Movie(
+                        id=self.canonical_movie_id(
+                            self.tmdb_synthetic_movie_id(tmdb_id),
+                            imdb_id=imdb_id,
+                        ),
+                        source_url=f"https://www.themoviedb.org/movie/{tmdb_id}",
+                        guide_rapide_id=self.tmdb_synthetic_movie_id(tmdb_id),
+                        title=normalize_text(str(details.get("title") or title)),
+                        year=year,
+                        director=director,
+                        actors=actors,
+                        runtime=runtime,
+                        genres=genres,
+                        synopsis=synopsis,
+                        rating=rating,
+                        voters=voters,
+                        poster=poster,
+                        trailer_url="",
+                        writers=writers,
+                        production_companies=production_companies,
+                        critic_ratings={},
+                        content_rating="",
+                        box_office="",
+                        awards="",
+                        metascore="",
                         imdb_id=imdb_id,
-                    ),
-                    source_url=f"https://www.themoviedb.org/movie/{tmdb_id}",
-                    guide_rapide_id=self.tmdb_synthetic_movie_id(tmdb_id),
-                    title=title,
-                    year=year,
-                    director=[],
-                    actors=[],
-                    runtime="",
-                    genres=[],
-                    synopsis=synopsis,
-                    rating="",
-                    voters=None,
-                    poster=poster,
-                    trailer_url="",
-                    writers=[],
-                    production_companies=[],
-                    critic_ratings={},
-                    content_rating="",
-                    box_office="",
-                    awards="",
-                    metascore="",
-                    imdb_id=imdb_id,
-                    production_countries=["France"],
-                    dvd_release_date=selected_release_date,
-                    bluray_release_date=selected_release_date,
-                    release_type=selected_release_type,
-                    release_text=tmdb_release_text,
-                    released=selected_release_date,
-                    physical_available=True,
-                    checked_at=datetime.now(timezone.utc).isoformat(),
-                    tmdb_id=tmdb_id,
-                    physical_release_date=selected_release_date,
-                    cinema_release_date=cinema_date,
-                )
+                        production_countries=production_countries,
+                        dvd_release_date=selected_release_date,
+                        bluray_release_date=selected_release_date,
+                        release_type=selected_release_type,
+                        release_text=tmdb_release_text,
+                        released=selected_release_date,
+                        physical_available=True,
+                        checked_at=datetime.now(timezone.utc).isoformat(),
+                        tmdb_id=tmdb_id,
+                        physical_release_date=selected_release_date,
+                        cinema_release_date=cinema_date,
+                    )
+                    if movie.imdb_id:
+                        self.apply_imdb_metadata(movie)
 
-                if movie.imdb_id:
-                    self.apply_imdb_metadata(movie)
+                    discovered.append(movie)
+                    window_movie_count += 1
 
-                discovered.append(movie)
+                page += 1
+                if pages_fetched % 25 == 0:
+                    log(
+                        f"[{self.elapsed()}] TMDB discovery progress: period={window_name}, "
+                        f"page={pages_fetched}/{total_pages}, candidates={candidates_checked}, "
+                        f"movies={window_movie_count}"
+                    )
 
-            if len(discovered) >= self.config.tmdb_discovery_max_movies_per_run:
-                break
-            page += 1
+            window_summaries.append(
+                f"{window_name}={window_movie_count} movies/{pages_fetched} pages "
+                f"({candidates_checked} candidates)"
+            )
 
         log(
             f"[{self.elapsed()}] TMDB discovery (physical/digital/tv): {len(discovered)} movies "
-            f"between {date_from_iso} and {date_to_iso}"
+            f"between {date_from_iso} and {date_to_iso}; "
+            f"{' | '.join(window_summaries)}; "
+            f"page_ceiling_per_window={self.TMDB_MAX_DISCOVER_PAGES}"
         )
         return discovered
 
