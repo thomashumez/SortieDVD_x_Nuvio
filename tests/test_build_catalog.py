@@ -532,6 +532,7 @@ class BuildCatalogTests(unittest.TestCase):
             recent_date = (today - timedelta(days=10)).isoformat()
             upcoming_date = (today + timedelta(days=30)).isoformat()
             queries: list[dict[str, str]] = []
+            details_requests: list[dict[str, str]] = []
 
             def fake_fetch_tmdb_json(path: str, params: dict | None = None, **kwargs: object) -> dict:
                 if path == "/discover/movie":
@@ -557,6 +558,7 @@ class BuildCatalogTests(unittest.TestCase):
                         ]
                     }
                 if path.startswith("/movie/"):
+                    details_requests.append(dict(params or {}))
                     tmdb_id = int(path.split("/")[2])
                     title = "Recent Film" if tmdb_id == 101 else "Upcoming Film"
                     return {
@@ -565,6 +567,16 @@ class BuildCatalogTests(unittest.TestCase):
                         "production_countries": [{"name": "United States"}],
                         "genres": [{"name": "Drama"}],
                         "credits": {"cast": [{"name": "Actor One"}], "crew": []},
+                        "videos": {
+                            "results": [
+                                {
+                                    "site": "YouTube",
+                                    "key": f"trailer-{tmdb_id}",
+                                    "type": "Trailer",
+                                    "official": True,
+                                }
+                            ]
+                        },
                         "runtime": 110,
                         "vote_average": 7.5,
                         "vote_count": 123,
@@ -572,7 +584,7 @@ class BuildCatalogTests(unittest.TestCase):
                 return {}
 
             with patch.object(builder, "fetch_tmdb_json", side_effect=fake_fetch_tmdb_json):
-                with patch.object(builder, "apply_imdb_metadata", return_value=False):
+                with patch.object(builder, "apply_imdb_metadata", return_value=False) as apply_metadata:
                     movies = builder.discover_tmdb_physical_movies()
 
             self.assertEqual([movie.title for movie in movies], ["Recent Film", "Upcoming Film"])
@@ -593,6 +605,16 @@ class BuildCatalogTests(unittest.TestCase):
             self.assertTrue(all("with_origin_country" not in query for query in queries))
             self.assertEqual(movies[0].production_countries, ["United States"])
             self.assertEqual(movies[0].actors, ["Actor One"])
+            self.assertEqual(
+                movies[0].trailer_url,
+                "https://www.youtube.com/watch?v=trailer-101",
+            )
+            self.assertEqual(movies[0].metadata_source, "tmdb")
+            apply_metadata.assert_not_called()
+            self.assertEqual(
+                [params.get("append_to_response") for params in details_requests],
+                ["external_ids,credits,videos", "external_ids,credits,videos"],
+            )
             self.assertEqual(movies[0].physical_release_date, recent_date)
             self.assertEqual(movies[1].physical_release_date, upcoming_date)
         finally:

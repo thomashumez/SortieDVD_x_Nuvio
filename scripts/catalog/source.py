@@ -775,7 +775,7 @@ class SourceMixin:
 
                     details_payload = self.fetch_tmdb_json(
                         f"/movie/{tmdb_id}",
-                        params={"append_to_response": "external_ids,credits"},
+                        params={"append_to_response": "external_ids,credits,videos"},
                         include_default_language=True,
                         allow_when_omdb=True,
                     )
@@ -818,6 +818,15 @@ class SourceMixin:
                     credits = details.get("credits")
                     cast = credits.get("cast") if isinstance(credits, dict) else []
                     crew = credits.get("crew") if isinstance(credits, dict) else []
+                    videos = details.get("videos")
+                    video_results = videos.get("results") if isinstance(videos, dict) else []
+                    trailer_url = (
+                        self.pick_tmdb_trailer_url(video_results)
+                        if isinstance(video_results, list)
+                        else ""
+                    )
+                    if not trailer_url and imdb_id:
+                        trailer_url = self.youtube_search_trailer_url(imdb_id, title)
                     actors = [
                         normalize_text(str(entry.get("name") or ""))
                         for entry in cast[:6]
@@ -886,7 +895,7 @@ class SourceMixin:
                         rating=rating,
                         voters=voters,
                         poster=poster,
-                        trailer_url="",
+                        trailer_url=trailer_url,
                         writers=writers,
                         production_companies=production_companies,
                         critic_ratings={},
@@ -906,10 +915,8 @@ class SourceMixin:
                         tmdb_id=tmdb_id,
                         physical_release_date=selected_release_date,
                         cinema_release_date=cinema_date,
+                        metadata_source="tmdb",
                     )
-                    if movie.imdb_id:
-                        self.apply_imdb_metadata(movie)
-
                     discovered.append(movie)
                     window_movie_count += 1
 
